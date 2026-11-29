@@ -1,15 +1,27 @@
-import React, { createContext, useContext, useEffect, useMemo, useState } from 'react';
-import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
-import { collection, onSnapshot, query, where } from 'firebase/firestore';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import type { User } from '@supabase/supabase-js';
+import { isSupabaseConfigured, onLedgerChanged, supabase } from '../lib/supabase.ts';
 import {
-  auth,
-  db,
-  googleAuthProvider,
-  handleFirestoreError,
-  OperationType,
-  testFirestoreConnection,
-} from '../lib/firebase.ts';
-import { bootstrapUserAndWorkspace } from '../lib/ledgerService.ts';
+  bootstrapUserAndWorkspace,
+  mapAccountRow,
+  mapAuditLogRow,
+  mapCashExchangeRow,
+  mapCategoryRow,
+  mapContactLedgerRow,
+  mapCustodialEntryRow,
+  mapDirectFundRow,
+  mapGroceryProductRow,
+  mapGroceryPurchaseRow,
+  mapGrocerySettlementRow,
+  mapMonthlyClosingRow,
+  mapMovementRow,
+  mapPersonalTxRow,
+  mapSpecialExpenseRow,
+  mapTransferRow,
+  mapTripExpenseRow,
+  mapTripRow,
+  mapWorkspaceMemberRow,
+} from '../lib/ledgerService.ts';
 import { computeDashboardSummaries, getDhakaMonthKey } from '../lib/money.ts';
 import type {
   AccountMovement,
@@ -34,13 +46,27 @@ import type {
   WorkspaceMember,
 } from '../types/accounting.ts';
 
+export interface AuthSessionUser {
+  uid: string;
+  email: string;
+  displayName: string;
+}
+
+interface SignUpResult {
+  needsEmailConfirmation: boolean;
+}
+
 interface HisabContextValue {
-  firebaseUser: User | null;
+  firebaseUser: AuthSessionUser | null;
   profile: UserProfile | null;
   authLoading: boolean;
   dataLoading: boolean;
+  authError: string;
+  signInWithEmail: (email: string, password: string) => Promise<void>;
+  signUpWithEmail: (email: string, password: string, displayName: string) => Promise<SignUpResult>;
   signInWithGoogle: () => Promise<void>;
   logout: () => Promise<void>;
+  refreshData: () => Promise<void>;
   theme: 'light' | 'dark';
   toggleTheme: () => void;
   useBengaliDigits: boolean;
@@ -75,11 +101,27 @@ interface HisabContextValue {
 
 const HisabContext = createContext<HisabContextValue | null>(null);
 
+function toSessionUser(user: User | null): AuthSessionUser | null {
+  if (!user) return null;
+  const meta = user.user_metadata as Record<string, unknown> | undefined;
+  const displayName =
+    (typeof meta?.full_name === 'string' && meta.full_name) ||
+    (typeof meta?.name === 'string' && meta.name) ||
+    user.email?.split('@')[0] ||
+    'User';
+  return {
+    uid: user.id,
+    email: user.email ?? '',
+    displayName,
+  };
+}
+
 export function HisabProvider({ children }: { children: React.ReactNode }) {
-  const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
+  const [firebaseUser, setFirebaseUser] = useState<AuthSessionUser | null>(null);
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
   const [dataLoading, setDataLoading] = useState(false);
+  const [authError, setAuthError] = useState('');
 
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
     if (typeof window !== 'undefined') {
@@ -123,121 +165,203 @@ export function HisabProvider({ children }: { children: React.ReactNode }) {
   }, [theme]);
 
   useEffect(() => {
-    testFirestoreConnection();
-    const unsub = onAuthStateChanged(auth, async (user) => {
-      setFirebaseUser(user);
-      if (!user) {
+    if (!isSupabaseConfigured || !supabase) {
+      setAuthLoading(false);
+      return;
+    }
+
+    let active = true;
+
+    const handleSessionUser = async (supaUser: User | null) => {
+      if (!active) return;
+      const mapped = toSessionUser(supaUser);
+      setFirebaseUser(mapped);
+      if (!mapped) {
         setProfile(null);
+        setAuthError('');
         setAuthLoading(false);
         return;
       }
       try {
         setAuthLoading(true);
-        const prof = await bootstrapUserAndWorkspace({
-          uid: user.uid,
-          email: user.email ?? '',
-          displayName: user.displayName ?? user.email ?? 'User',
-        });
-        setProfile(prof);
+        setAuthError('');
+        const prof = await bootstrapUserAndWorkspace(mapped);
+        if (active) setProfile(prof);
       } catch (err) {
-        console.error('Bootstrap failed:', err);
+        console.error('Supabase bootstrap failed:', err);
+        if (active) {
+          setAuthError(
+            err instanceof Error
+              ? err.message
+              : 'ওয়ার্কস্পেস লোড করতে সমস্যা হয়েছে। supabase/schema.sql রান করা হয়েছে কিনা যাচাই করুন।'
+          );
+          setProfile(null);
+        }
       } finally {
-        setAuthLoading(false);
+        if (active) setAuthLoading(false);
       }
+    };
+
+    supabase.auth.getSession().then(({ data }) => {
+      void handleSessionUser(data.session?.user ?? null);
     });
-    return () => unsub();
+
+    const { data: sub } = supabase.auth.onAuthStateChange((_event, session) => {
+      void handleSessionUser(session?.user ?? null);
+    });
+
+    return () => {
+      active = false;
+      sub.subscription.unsubscribe();
+    };
   }, []);
 
-  useEffect(() => {
-    if (!profile || !firebaseUser) {
-      setAccounts([]);
-      setMovements([]);
-      setTransfers([]);
-      setMonthlyClosings([]);
-      setCategories([]);
-      setPersonalTransactions([]);
-      setTrips([]);
-      setTripExpenses([]);
-      setGroceryProducts([]);
-      setGroceryPurchases([]);
-      setGrocerySettlements([]);
-      setDirectFunds([]);
-      setCustodialEntries([]);
-      setCashExchanges([]);
-      setContacts([]);
-      setSpecialExpenses([]);
-      setWorkspaceMembers([]);
-      setAuditLogs([]);
+  const clearLedgerState = useCallback(() => {
+    setAccounts([]);
+    setMovements([]);
+    setTransfers([]);
+    setMonthlyClosings([]);
+    setCategories([]);
+    setPersonalTransactions([]);
+    setTrips([]);
+    setTripExpenses([]);
+    setGroceryProducts([]);
+    setGroceryPurchases([]);
+    setGrocerySettlements([]);
+    setDirectFunds([]);
+    setCustodialEntries([]);
+    setCashExchanges([]);
+    setContacts([]);
+    setSpecialExpenses([]);
+    setWorkspaceMembers([]);
+    setAuditLogs([]);
+  }, []);
+
+  const loadAllTables = useCallback(async () => {
+    const sb = supabase;
+    if (!sb || !profile || !firebaseUser) {
+      clearLedgerState();
       return;
     }
 
-    setDataLoading(true);
-    const unsubs: (() => void)[] = [];
     const ownerUid = profile.workspaceOwnerUid;
-    const isOwner = ownerUid === firebaseUser.uid || profile.role === 'super_admin';
+    const isSuper = profile.role === 'super_admin' || ownerUid === firebaseUser.uid;
+    const hasMod = (mod: ModuleKey) => isSuper || Boolean(profile.permissions?.[mod]?.view);
 
-    const subscribeCol = <T,>(
-      colName: string,
-      mod: ModuleKey,
-      setter: React.Dispatch<React.SetStateAction<T[]>>,
-      allowSharedQuery = false
+    const fetchTable = async <T,>(
+      table: string,
+      enabled: boolean,
+      mapper: (r: Record<string, unknown>) => T,
+      setter: React.Dispatch<React.SetStateAction<T[]>>
     ) => {
-      const hasAccess = profile.role === 'super_admin' || profile.permissions?.[mod]?.view;
-      if (!hasAccess) {
+      if (!enabled) {
         setter([]);
         return;
       }
-      const q = isOwner
-        ? query(collection(db, colName), where('ownerId', '==', ownerUid))
-        : allowSharedQuery
-        ? query(collection(db, colName), where('viewerEmails', 'array-contains', profile.email))
-        : query(collection(db, colName), where('ownerId', '==', ownerUid));
-
-      const unsub = onSnapshot(
-        q,
-        (snap) => {
-          const rows = snap.docs.map((d) => ({ id: d.id, ...d.data() }) as T);
-          setter(rows);
-        },
-        (err) => {
-          handleFirestoreError(err, OperationType.LIST, colName);
-        }
-      );
-      unsubs.push(unsub);
+      const { data, error } = await sb.from(table).select('*').eq('owner_id', ownerUid);
+      if (error) {
+        console.warn(`Table load skipped (${table}):`, error.message);
+        return;
+      }
+      setter(((data ?? []) as Record<string, unknown>[]).map(mapper));
     };
 
-    subscribeCol<FinancialAccount>('accounts', 'accounts', setAccounts, true);
-    subscribeCol<AccountMovement>('account_movements', 'accounts', setMovements, false);
-    subscribeCol<AccountTransfer>('account_transfers', 'accounts', setTransfers, false);
-    subscribeCol<MonthlyClosing>('monthly_closings', 'accounts', setMonthlyClosings, false);
-    subscribeCol<TransactionCategory>('categories', 'personal', setCategories, true);
-    subscribeCol<PersonalTransaction>('personal_transactions', 'personal', setPersonalTransactions, true);
-    subscribeCol<Trip>('trips', 'trips', setTrips, false);
-    subscribeCol<TripExpense>('trip_expenses', 'trips', setTripExpenses, false);
-    subscribeCol<GroceryProduct>('grocery_products', 'grocery', setGroceryProducts, true);
-    subscribeCol<GroceryPurchase>('grocery_purchases', 'grocery', setGroceryPurchases, true);
-    subscribeCol<GrocerySettlement>('grocery_settlements', 'grocery', setGrocerySettlements, true);
-    subscribeCol<DirectFund>('direct_funds', 'direct_funds', setDirectFunds, false);
-    subscribeCol<CustodialEntry>('custodial_ledger', 'custodial', setCustodialEntries, false);
-    subscribeCol<CashExchange>('cash_exchanges', 'cash_exchange', setCashExchanges, false);
-    subscribeCol<ContactLedger>('contacts_ledger', 'loans', setContacts, false);
-    subscribeCol<SpecialExpense>('special_expenses', 'special_expenses', setSpecialExpenses, false);
-    subscribeCol<WorkspaceMember>('workspace_members', 'admin', setWorkspaceMembers, false);
-    subscribeCol<AuditLog>('audit_logs', 'admin', setAuditLogs, false);
+    setDataLoading(true);
+    try {
+      await Promise.all([
+        fetchTable('accounts', true, mapAccountRow, setAccounts),
+        fetchTable('account_movements', hasMod('accounts'), mapMovementRow, setMovements),
+        fetchTable('account_transfers', hasMod('accounts'), mapTransferRow, setTransfers),
+        fetchTable('monthly_closings', hasMod('accounts'), mapMonthlyClosingRow, setMonthlyClosings),
+        fetchTable('categories', hasMod('personal'), mapCategoryRow, setCategories),
+        fetchTable('personal_transactions', hasMod('personal'), mapPersonalTxRow, setPersonalTransactions),
+        fetchTable('trips', hasMod('trips'), mapTripRow, setTrips),
+        fetchTable('trip_expenses', hasMod('trips'), mapTripExpenseRow, setTripExpenses),
+        fetchTable('grocery_products', hasMod('grocery'), mapGroceryProductRow, setGroceryProducts),
+        fetchTable('grocery_purchases', hasMod('grocery'), mapGroceryPurchaseRow, setGroceryPurchases),
+        fetchTable('grocery_settlements', hasMod('grocery'), mapGrocerySettlementRow, setGrocerySettlements),
+        fetchTable('direct_funds', hasMod('direct_funds'), mapDirectFundRow, setDirectFunds),
+        fetchTable('custodial_ledger', hasMod('custodial'), mapCustodialEntryRow, setCustodialEntries),
+        fetchTable('cash_exchanges', hasMod('cash_exchange'), mapCashExchangeRow, setCashExchanges),
+        fetchTable('contacts_ledger', hasMod('loans'), mapContactLedgerRow, setContacts),
+        fetchTable('special_expenses', hasMod('special_expenses'), mapSpecialExpenseRow, setSpecialExpenses),
+        fetchTable('workspace_members', hasMod('admin'), mapWorkspaceMemberRow, setWorkspaceMembers),
+        fetchTable('audit_logs', hasMod('admin'), mapAuditLogRow, setAuditLogs),
+      ]);
+    } finally {
+      setDataLoading(false);
+    }
+  }, [clearLedgerState, firebaseUser, profile]);
 
-    setDataLoading(false);
+  useEffect(() => {
+    void loadAllTables();
+    const unsubChanged = onLedgerChanged(() => {
+      void loadAllTables();
+    });
+
+    const sb = supabase;
+    if (!sb || !profile) {
+      return () => {
+        unsubChanged();
+      };
+    }
+
+    const channel = sb
+      .channel(`hisabnama_${profile.workspaceOwnerUid}`)
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', filter: `owner_id=eq.${profile.workspaceOwnerUid}` },
+        () => {
+          void loadAllTables();
+        }
+      )
+      .subscribe();
 
     return () => {
-      for (const u of unsubs) u();
+      unsubChanged();
+      void sb.removeChannel(channel);
     };
-  }, [profile, firebaseUser]);
+  }, [loadAllTables, profile]);
+
+  const signInWithEmail = async (email: string, password: string) => {
+    if (!supabase) throw new Error('Supabase কনফিগার করা হয়নি।');
+    const { error } = await supabase.auth.signInWithPassword({
+      email: email.trim(),
+      password,
+    });
+    if (error) throw new Error(error.message);
+  };
+
+  const signUpWithEmail = async (
+    email: string,
+    password: string,
+    displayName: string
+  ): Promise<SignUpResult> => {
+    if (!supabase) throw new Error('Supabase কনফিগার করা হয়নি।');
+    const { data, error } = await supabase.auth.signUp({
+      email: email.trim(),
+      password,
+      options: {
+        data: { full_name: displayName.trim() },
+      },
+    });
+    if (error) throw new Error(error.message);
+    return { needsEmailConfirmation: !data.session };
+  };
 
   const signInWithGoogle = async () => {
-    await signInWithPopup(auth, googleAuthProvider);
+    if (!supabase) throw new Error('Supabase কনফিগার করা হয়নি।');
+    const redirectTo = typeof window !== 'undefined' ? window.location.origin : undefined;
+    const { error } = await supabase.auth.signInWithOAuth({
+      provider: 'google',
+      options: redirectTo ? { redirectTo } : undefined,
+    });
+    if (error) throw new Error(error.message);
   };
 
   const logout = async () => {
-    await signOut(auth);
+    if (!supabase) return;
+    await supabase.auth.signOut();
   };
 
   const toggleTheme = () => setTheme((prev) => (prev === 'light' ? 'dark' : 'light'));
@@ -286,8 +410,12 @@ export function HisabProvider({ children }: { children: React.ReactNode }) {
         profile,
         authLoading,
         dataLoading,
+        authError,
+        signInWithEmail,
+        signUpWithEmail,
         signInWithGoogle,
         logout,
+        refreshData: loadAllTables,
         theme,
         toggleTheme,
         useBengaliDigits,

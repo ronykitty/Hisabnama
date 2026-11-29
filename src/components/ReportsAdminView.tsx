@@ -396,7 +396,7 @@ export function ReportsAdminView({ initialTab = 'reports' }: { initialTab?: 'rep
                   <UserPlus className="w-4 h-4 text-[#0B5D4B]" />
                   নতুন ব্যবহারকারী ও ডেটাবেস পারমিশন (RBAC)
                 </h2>
-                <span className="text-xs text-stone-500">Firestore Security Rules দ্বারা সুরক্ষিত</span>
+                <span className="text-xs text-stone-500">Supabase Row Level Security (RLS) দ্বারা সুরক্ষিত</span>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">

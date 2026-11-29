@@ -1,16 +1,4 @@
-import {
-  collection,
-  doc,
-  getDoc,
-  getDocs,
-  query,
-  runTransaction,
-  serverTimestamp,
-  setDoc,
-  where,
-  writeBatch,
-} from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from './firebase.ts';
+import { emitLedgerChanged, requireSupabase } from './supabase.ts';
 import {
   computeLineTotalPaisa,
   generateId,
@@ -28,7 +16,9 @@ import {
 } from './seedData.ts';
 import type {
   AccountMovement,
+  AccountTransfer,
   AccountType,
+  AuditLog,
   CashExchange,
   ContactLedger,
   ContactLedgerEntry,
@@ -43,6 +33,7 @@ import type {
   GroceryPurchaseItem,
   GrocerySettlement,
   GrocerySettlementPayment,
+  MonthlyClosing,
   MonthlyClosingSnapshot,
   PermissionMatrix,
   PersonalTransaction,
@@ -50,20 +41,11 @@ import type {
   SpecialExpense,
   TransactionCategory,
   Trip,
+  TripExpense,
   TripExpenseCategory,
   UserProfile,
   WorkspaceMember,
 } from '../types/accounting.ts';
-
-function stripUndefined<T extends Record<string, unknown>>(obj: T): T {
-  const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(obj)) {
-    if (v !== undefined) {
-      out[k] = v;
-    }
-  }
-  return out as T;
-}
 
 export interface ActorContext {
   uid: string;
@@ -73,241 +55,618 @@ export interface ActorContext {
   editorEmails?: string[];
 }
 
-function buildAuditDoc(
+function throwIfError(error: { message: string; code?: string } | null, context: string): void {
+  if (error) {
+    if (error.message.includes('relation') && error.message.includes('does not exist')) {
+      throw new Error(
+        `Supabase ডেটাবেস টেবিল এখনও তৈরি হয়নি (${context})। অনুগ্রহ করে supabase/schema.sql স্ক্রিপ্টটি Supabase SQL Editor-এ রান করুন।`
+      );
+    }
+    throw new Error(`${context}: ${error.message}`);
+  }
+}
+
+// ---------- ROW MAPPERS (snake_case <-> camelCase) ----------
+
+export function mapUserProfileRow(r: Record<string, unknown>): UserProfile {
+  return {
+    id: String(r.id),
+    uid: String(r.uid),
+    email: String(r.email),
+    displayName: String(r.display_name ?? ''),
+    role: r.role as RoleKey,
+    workspaceOwnerUid: String(r.workspace_owner_uid),
+    isActive: Boolean(r.is_active),
+    permissions: r.permissions as PermissionMatrix,
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+  };
+}
+
+export function mapWorkspaceMemberRow(r: Record<string, unknown>): WorkspaceMember {
+  return {
+    id: String(r.id),
+    ownerId: String(r.owner_id),
+    username: String(r.username),
+    email: String(r.email),
+    role: r.role as RoleKey,
+    isActive: Boolean(r.is_active),
+    permissions: r.permissions as PermissionMatrix,
+    viewerEmails: [String(r.email)],
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+  };
+}
+
+export function mapAccountRow(r: Record<string, unknown>): FinancialAccount {
+  return {
+    id: String(r.id),
+    ownerId: String(r.owner_id),
+    name: String(r.name),
+    accountType: r.account_type as AccountType,
+    bankName: r.bank_name ? String(r.bank_name) : undefined,
+    accountNumberMasked: r.account_number_masked ? String(r.account_number_masked) : undefined,
+    openingBalancePaisa: Number(r.opening_balance_paisa ?? 0),
+    currentBalancePaisa: Number(r.current_balance_paisa ?? 0),
+    isActive: Boolean(r.is_active),
+    viewerEmails: [],
+    editorEmails: [],
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+  };
+}
+
+export function mapMovementRow(r: Record<string, unknown>): AccountMovement {
+  return {
+    id: String(r.id),
+    ownerId: String(r.owner_id),
+    accountId: String(r.account_id),
+    movementType: String(r.movement_type),
+    direction: r.direction as 'credit' | 'debit',
+    amountPaisa: Number(r.amount_paisa ?? 0),
+    balanceAfterPaisa: Number(r.balance_after_paisa ?? 0),
+    referenceModule: String(r.reference_module),
+    referenceId: String(r.reference_id),
+    occurredAt: String(r.occurred_at),
+    description: String(r.description),
+    viewerEmails: [],
+    createdAt: r.created_at,
+  };
+}
+
+export function mapTransferRow(r: Record<string, unknown>): AccountTransfer {
+  return {
+    id: String(r.id),
+    ownerId: String(r.owner_id),
+    fromAccountId: String(r.from_account_id),
+    toAccountId: String(r.to_account_id),
+    amountPaisa: Number(r.amount_paisa ?? 0),
+    transferType: r.transfer_type as 'transfer' | 'adjustment',
+    occurredAt: String(r.occurred_at),
+    notes: r.notes ? String(r.notes) : undefined,
+    idempotencyKey: String(r.idempotency_key),
+    viewerEmails: [],
+    createdAt: r.created_at,
+  };
+}
+
+export function mapMonthlyClosingRow(r: Record<string, unknown>): MonthlyClosing {
+  return {
+    id: String(r.id),
+    ownerId: String(r.owner_id),
+    monthKey: String(r.month_key),
+    totalPersonalAssetsPaisa: Number(r.total_personal_assets_paisa ?? 0),
+    totalCustodialPaisa: Number(r.total_custodial_paisa ?? 0),
+    accountSnapshots: (r.account_snapshots as MonthlyClosingSnapshot[]) ?? [],
+    notes: r.notes ? String(r.notes) : undefined,
+    viewerEmails: [],
+    createdAt: r.created_at,
+  };
+}
+
+export function mapCategoryRow(r: Record<string, unknown>): TransactionCategory {
+  return {
+    id: String(r.id),
+    ownerId: String(r.owner_id),
+    kind: r.kind as 'expense' | 'income',
+    name: String(r.name),
+    nameBn: String(r.name_bn),
+    parentId: r.parent_id ? String(r.parent_id) : undefined,
+    isSystem: Boolean(r.is_system),
+    isActive: Boolean(r.is_active),
+    viewerEmails: [],
+    editorEmails: [],
+    createdAt: r.created_at,
+  };
+}
+
+export function mapPersonalTxRow(r: Record<string, unknown>): PersonalTransaction {
+  return {
+    id: String(r.id),
+    ownerId: String(r.owner_id),
+    type: r.type as 'income' | 'expense',
+    amountPaisa: Number(r.amount_paisa ?? 0),
+    occurredAt: String(r.occurred_at),
+    monthKey: String(r.month_key),
+    categoryId: String(r.category_id),
+    categoryName: String(r.category_name),
+    subcategoryId: r.subcategory_id ? String(r.subcategory_id) : undefined,
+    subcategoryName: r.subcategory_name ? String(r.subcategory_name) : undefined,
+    accountId: String(r.account_id),
+    description: String(r.description ?? ''),
+    sourceOrPayer: r.source_or_payer ? String(r.source_or_payer) : undefined,
+    location: r.location ? String(r.location) : undefined,
+    beneficiary: r.beneficiary ? String(r.beneficiary) : undefined,
+    attachmentName: r.attachment_name ? String(r.attachment_name) : undefined,
+    tripId: r.trip_id ? String(r.trip_id) : undefined,
+    linkedDirectFundId: r.linked_direct_fund_id ? String(r.linked_direct_fund_id) : undefined,
+    isReversal: Boolean(r.is_reversal),
+    reversesTransactionId: r.reverses_transaction_id ? String(r.reverses_transaction_id) : undefined,
+    idempotencyKey: String(r.idempotency_key),
+    viewerEmails: [],
+    editorEmails: [],
+    createdAt: r.created_at,
+  };
+}
+
+export function mapTripRow(r: Record<string, unknown>): Trip {
+  return {
+    id: String(r.id),
+    ownerId: String(r.owner_id),
+    name: String(r.name),
+    destination: String(r.destination),
+    country: String(r.country),
+    city: String(r.city),
+    startDate: String(r.start_date),
+    endDate: String(r.end_date),
+    transportType: String(r.transport_type),
+    totalExpensePaisa: Number(r.total_expense_paisa ?? 0),
+    notes: r.notes ? String(r.notes) : undefined,
+    viewerEmails: [],
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+  };
+}
+
+export function mapTripExpenseRow(r: Record<string, unknown>): TripExpense {
+  return {
+    id: String(r.id),
+    ownerId: String(r.owner_id),
+    tripId: String(r.trip_id),
+    category: r.category as TripExpenseCategory,
+    amountPaisa: Number(r.amount_paisa ?? 0),
+    accountId: String(r.account_id),
+    occurredAt: String(r.occurred_at),
+    description: String(r.description),
+    linkedPersonalTxId: r.linked_personal_tx_id ? String(r.linked_personal_tx_id) : undefined,
+    viewerEmails: [],
+    createdAt: r.created_at,
+  };
+}
+
+export function mapGroceryProductRow(r: Record<string, unknown>): GroceryProduct {
+  return {
+    id: String(r.id),
+    ownerId: String(r.owner_id),
+    name: String(r.name),
+    nameBn: String(r.name_bn),
+    parentCategory: String(r.parent_category),
+    defaultUnit: String(r.default_unit),
+    defaultUnitPricePaisa:
+      r.default_unit_price_paisa !== null && r.default_unit_price_paisa !== undefined
+        ? Number(r.default_unit_price_paisa)
+        : undefined,
+    isActive: Boolean(r.is_active),
+    isCustom: Boolean(r.is_custom),
+    viewerEmails: [],
+    editorEmails: [],
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+  };
+}
+
+export function mapGroceryPurchaseRow(r: Record<string, unknown>): GroceryPurchase {
+  return {
+    id: String(r.id),
+    ownerId: String(r.owner_id),
+    monthKey: String(r.month_key),
+    purchasedAt: String(r.purchased_at),
+    vendorName: String(r.vendor_name),
+    accountId: String(r.account_id),
+    notes: r.notes ? String(r.notes) : undefined,
+    receiptName: r.receipt_name ? String(r.receipt_name) : undefined,
+    totalAmountPaisa: Number(r.total_amount_paisa ?? 0),
+    items: (r.items as GroceryPurchaseItem[]) ?? [],
+    idempotencyKey: String(r.idempotency_key),
+    viewerEmails: [],
+    editorEmails: [],
+    createdAt: r.created_at,
+  };
+}
+
+export function mapGrocerySettlementRow(r: Record<string, unknown>): GrocerySettlement {
+  return {
+    id: String(r.id),
+    ownerId: String(r.owner_id),
+    monthKey: String(r.month_key),
+    totalGroceryPaisa: Number(r.total_grocery_paisa ?? 0),
+    previousUnpaidPaisa: Number(r.previous_unpaid_paisa ?? 0),
+    paidPaisa: Number(r.paid_paisa ?? 0),
+    remainingDuePaisa: Number(r.remaining_due_paisa ?? 0),
+    status: r.status as GrocerySettlement['status'],
+    payments: (r.payments as GrocerySettlementPayment[]) ?? [],
+    viewerEmails: [],
+    editorEmails: [],
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+  };
+}
+
+export function mapDirectFundRow(r: Record<string, unknown>): DirectFund {
+  return {
+    id: String(r.id),
+    ownerId: String(r.owner_id),
+    category: String(r.category),
+    purpose: String(r.purpose),
+    amountReceivedPaisa: Number(r.amount_received_paisa ?? 0),
+    amountSpentPaisa: Number(r.amount_spent_paisa ?? 0),
+    refundsPaisa: Number(r.refunds_paisa ?? 0),
+    remainingPaisa: Number(r.remaining_paisa ?? 0),
+    retainedSurplusPaisa: Number(r.retained_surplus_paisa ?? 0),
+    receivingAccountId: String(r.receiving_account_id),
+    receivedAt: String(r.received_at),
+    status: r.status as DirectFund['status'],
+    settledAt: r.settled_at ? String(r.settled_at) : undefined,
+    surplusIncomeTxId: r.surplus_income_tx_id ? String(r.surplus_income_tx_id) : undefined,
+    expenses: (r.expenses as DirectFundExpenseItem[]) ?? [],
+    viewerEmails: [],
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+  };
+}
+
+export function mapCustodialEntryRow(r: Record<string, unknown>): CustodialEntry {
+  return {
+    id: String(r.id),
+    ownerId: String(r.owner_id),
+    entryType: r.entry_type as CustodialEntryType,
+    amountPaisa: Number(r.amount_paisa ?? 0),
+    accountId: String(r.account_id),
+    recipient: r.recipient ? String(r.recipient) : undefined,
+    paymentMethod: r.payment_method ? String(r.payment_method) : undefined,
+    reference: r.reference ? String(r.reference) : undefined,
+    occurredAt: String(r.occurred_at),
+    notes: r.notes ? String(r.notes) : undefined,
+    idempotencyKey: String(r.idempotency_key),
+    viewerEmails: [],
+    createdAt: r.created_at,
+  };
+}
+
+export function mapCashExchangeRow(r: Record<string, unknown>): CashExchange {
+  return {
+    id: String(r.id),
+    ownerId: String(r.owner_id),
+    personName: String(r.person_name),
+    sourceAccountId: String(r.source_account_id),
+    destinationAccountId: String(r.destination_account_id),
+    settlementAccountId: r.settlement_account_id ? String(r.settlement_account_id) : undefined,
+    amountPaisa: Number(r.amount_paisa ?? 0),
+    occurredAt: String(r.occurred_at),
+    status: r.status as 'PENDING' | 'COMPLETED',
+    reference: r.reference ? String(r.reference) : undefined,
+    notes: r.notes ? String(r.notes) : undefined,
+    idempotencyKey: String(r.idempotency_key),
+    viewerEmails: [],
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+  };
+}
+
+export function mapContactLedgerRow(r: Record<string, unknown>): ContactLedger {
+  return {
+    id: String(r.id),
+    ownerId: String(r.owner_id),
+    ledgerType: r.ledger_type as ContactLedgerType,
+    personName: String(r.person_name),
+    principalPaisa: Number(r.principal_paisa ?? 0),
+    additionalBorrowedPaisa: Number(r.additional_borrowed_paisa ?? 0),
+    interestPaisa: Number(r.interest_paisa ?? 0),
+    paidPaisa: Number(r.paid_paisa ?? 0),
+    remainingPaisa: Number(r.remaining_paisa ?? 0),
+    startDate: String(r.start_date),
+    dueDate: r.due_date ? String(r.due_date) : undefined,
+    accountId: r.account_id ? String(r.account_id) : undefined,
+    notes: r.notes ? String(r.notes) : undefined,
+    entries: (r.entries as ContactLedgerEntry[]) ?? [],
+    viewerEmails: [],
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+  };
+}
+
+export function mapSpecialExpenseRow(r: Record<string, unknown>): SpecialExpense {
+  return {
+    id: String(r.id),
+    ownerId: String(r.owner_id),
+    year: Number(r.year),
+    category: String(r.category),
+    title: String(r.title),
+    amountPaisa: Number(r.amount_paisa ?? 0),
+    accountId: String(r.account_id),
+    occurredAt: String(r.occurred_at),
+    isRecurring: Boolean(r.is_recurring),
+    notes: r.notes ? String(r.notes) : undefined,
+    viewerEmails: [],
+    createdAt: r.created_at,
+  };
+}
+
+export function mapAuditLogRow(r: Record<string, unknown>): AuditLog {
+  return {
+    id: String(r.id),
+    ownerId: String(r.owner_id),
+    actorUid: String(r.actor_uid),
+    actorEmail: String(r.actor_email),
+    action: String(r.action),
+    module: String(r.module),
+    entityId: String(r.entity_id),
+    summary: String(r.summary),
+    occurredAt: String(r.occurred_at),
+    viewerEmails: [],
+    createdAt: r.created_at,
+  };
+}
+
+// ---------- INTERNAL HELPERS ----------
+
+async function writeAuditLog(
   actor: ActorContext,
   action: string,
   module: string,
   entityId: string,
   summary: string
-) {
-  return {
-    ownerId: actor.ownerId,
-    actorUid: actor.uid,
-    actorEmail: actor.email,
+): Promise<void> {
+  const sb = requireSupabase();
+  const auditId = generateId('aud');
+  const { error } = await sb.from('audit_logs').insert({
+    id: auditId,
+    owner_id: actor.ownerId,
+    actor_uid: actor.uid,
+    actor_email: actor.email,
     action,
     module,
-    entityId,
+    entity_id: entityId,
     summary: summary.slice(0, 390),
-    occurredAt: getDhakaNowIso(),
-    viewerEmails: [],
-    createdAt: serverTimestamp(),
-  };
+    occurred_at: getDhakaNowIso(),
+  });
+  throwIfError(error, 'audit_logs');
 }
+
+async function applyAccountDelta(params: {
+  ownerId: string;
+  accountId: string;
+  deltaPaisa: number;
+  movementType: string;
+  referenceModule: string;
+  referenceId: string;
+  occurredAt: string;
+  description: string;
+}): Promise<{ newBalancePaisa: number; accountName: string }> {
+  const sb = requireSupabase();
+  const { data: accData, error: accErr } = await sb
+    .from('accounts')
+    .select('id, name, current_balance_paisa')
+    .eq('id', params.accountId)
+    .eq('owner_id', params.ownerId)
+    .single();
+
+  throwIfError(accErr, 'accounts fetch');
+  if (!accData) throw new Error('অ্যাকাউন্ট পাওয়া যায়নি।');
+
+  const currentBal = Number(accData.current_balance_paisa ?? 0);
+  const newBal = currentBal + params.deltaPaisa;
+
+  const { error: updErr } = await sb
+    .from('accounts')
+    .update({
+      current_balance_paisa: newBal,
+      updated_at: new Date().toISOString(),
+    })
+    .eq('id', params.accountId)
+    .eq('owner_id', params.ownerId)
+    .eq('current_balance_paisa', currentBal);
+
+  throwIfError(updErr, 'accounts balance update');
+
+  const movId = generateId('mov');
+  const { error: movErr } = await sb.from('account_movements').insert({
+    id: movId,
+    owner_id: params.ownerId,
+    account_id: params.accountId,
+    movement_type: params.movementType,
+    direction: params.deltaPaisa >= 0 ? 'credit' : 'debit',
+    amount_paisa: Math.abs(params.deltaPaisa),
+    balance_after_paisa: newBal,
+    reference_module: params.referenceModule,
+    reference_id: params.referenceId,
+    occurred_at: params.occurredAt,
+    description: params.description,
+  });
+  throwIfError(movErr, 'account_movements insert');
+
+  return { newBalancePaisa: newBal, accountName: String(accData.name) };
+}
+
+// ---------- BOOTSTRAP & SEEDING ----------
 
 export async function bootstrapUserAndWorkspace(params: {
   uid: string;
   email: string;
   displayName: string;
 }): Promise<UserProfile> {
+  const sb = requireSupabase();
   const { uid, email, displayName } = params;
-  const userRef = doc(db, 'users', uid);
+  const emailLower = email.trim().toLowerCase();
+  const isPrimarySuperAdmin = emailLower === 'calyxordusk@gmail.com';
 
-  try {
-    const existingSnap = await getDoc(userRef);
-    const isPrimarySuperAdmin = email.toLowerCase() === 'calyxordusk@gmail.com';
+  const { data: existingRow, error: fetchErr } = await sb
+    .from('user_profiles')
+    .select('*')
+    .eq('id', uid)
+    .maybeSingle();
 
-    if (isPrimarySuperAdmin) {
-      await setDoc(
-        doc(db, 'admins', uid),
-        { uid, email, grantedAt: serverTimestamp() },
-        { merge: true }
-      );
+  throwIfError(fetchErr, 'user_profiles fetch');
+
+  // Check if invited via workspace_members
+  let invitedMember: WorkspaceMember | null = null;
+  if (!isPrimarySuperAdmin && emailLower) {
+    const { data: memRows, error: memErr } = await sb
+      .from('workspace_members')
+      .select('*')
+      .ilike('email', emailLower)
+      .eq('is_active', true)
+      .limit(1);
+    throwIfError(memErr, 'workspace_members lookup');
+    if (memRows && memRows.length > 0) {
+      invitedMember = mapWorkspaceMemberRow(memRows[0]);
     }
+  }
 
-    if (existingSnap.exists()) {
-      const existing = existingSnap.data() as UserProfile;
-      // Check if super admin updated their role in workspace_members
-      if (!isPrimarySuperAdmin) {
-        const memQ = query(
-          collection(db, 'workspace_members'),
-          where('viewerEmails', 'array-contains', email)
-        );
-        const memSnap = await getDocs(memQ);
-        if (!memSnap.empty) {
-          const member = memSnap.docs[0].data() as WorkspaceMember;
-          const synced: UserProfile = {
-            ...existing,
-            id: uid,
-            role: member.role,
-            workspaceOwnerUid: member.ownerId,
-            isActive: member.isActive,
-            permissions: member.permissions,
-          };
-          return synced;
-        }
-      }
-      return { ...existing, id: uid };
+  if (existingRow) {
+    const existing = mapUserProfileRow(existingRow);
+    if (invitedMember) {
+      return {
+        ...existing,
+        role: invitedMember.role,
+        workspaceOwnerUid: invitedMember.ownerId,
+        isActive: invitedMember.isActive,
+        permissions: invitedMember.permissions,
+      };
     }
-
-    // Check if invited via workspace_members
-    let role: RoleKey = isPrimarySuperAdmin ? 'super_admin' : 'super_admin';
-    let workspaceOwnerUid = uid;
-    let permissions = createRolePermissions(role);
-
-    if (!isPrimarySuperAdmin) {
-      const memQ = query(
-        collection(db, 'workspace_members'),
-        where('viewerEmails', 'array-contains', email)
-      );
-      const memSnap = await getDocs(memQ);
-      if (!memSnap.empty) {
-        const member = memSnap.docs[0].data() as WorkspaceMember;
-        role = member.role;
-        workspaceOwnerUid = member.ownerId;
-        permissions = member.permissions;
-      } else {
-        // Standalone user gets their own personal Super Admin workspace
-        role = 'super_admin';
-        workspaceOwnerUid = uid;
-        permissions = createRolePermissions('super_admin');
-      }
+    if (existing.workspaceOwnerUid === uid) {
+      await seedDefaultsIfEmpty({ uid, email: emailLower, ownerId: uid });
     }
+    return existing;
+  }
 
-    const profilePayload = {
-      uid,
-      email,
-      displayName: displayName || email.split('@')[0] || 'User',
-      role,
-      workspaceOwnerUid,
-      isActive: true,
-      permissions,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    };
+  const role: RoleKey = invitedMember ? invitedMember.role : 'super_admin';
+  const workspaceOwnerUid = invitedMember ? invitedMember.ownerId : uid;
+  const permissions = invitedMember ? invitedMember.permissions : createRolePermissions('super_admin');
+  const cleanDisplayName = displayName || emailLower.split('@')[0] || 'User';
 
-    await setDoc(userRef, profilePayload);
-
-    // Seed defaults ONLY if this user owns their own workspace
-    if (workspaceOwnerUid === uid) {
-      await seedDefaultsIfEmpty({ uid, email, ownerId: uid });
-    }
-
-    return {
+  const { data: insertedRow, error: insertErr } = await sb
+    .from('user_profiles')
+    .insert({
       id: uid,
       uid,
-      email,
-      displayName: profilePayload.displayName,
+      email: emailLower,
+      display_name: cleanDisplayName,
       role,
-      workspaceOwnerUid,
-      isActive: true,
+      workspace_owner_uid: workspaceOwnerUid,
+      is_active: true,
       permissions,
-    };
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `users/${uid}`);
+    })
+    .select('*')
+    .single();
+
+  throwIfError(insertErr, 'user_profiles insert');
+
+  if (workspaceOwnerUid === uid) {
+    await seedDefaultsIfEmpty({ uid, email: emailLower, ownerId: uid });
   }
+
+  return mapUserProfileRow(insertedRow);
 }
 
 export async function seedDefaultsIfEmpty(actor: ActorContext): Promise<void> {
-  try {
-    const [accSnap, catSnap, prodSnap] = await Promise.all([
-      getDocs(query(collection(db, 'accounts'), where('ownerId', '==', actor.ownerId))),
-      getDocs(query(collection(db, 'categories'), where('ownerId', '==', actor.ownerId))),
-      getDocs(query(collection(db, 'grocery_products'), where('ownerId', '==', actor.ownerId))),
-    ]);
+  const sb = requireSupabase();
+  const prefix = actor.ownerId.slice(0, 8);
 
-    const batch = writeBatch(db);
-    let hasWrites = false;
+  const [accRes, catRes, prodRes] = await Promise.all([
+    sb.from('accounts').select('id').eq('owner_id', actor.ownerId).limit(1),
+    sb.from('categories').select('id').eq('owner_id', actor.ownerId).limit(1),
+    sb.from('grocery_products').select('id').eq('owner_id', actor.ownerId).limit(1),
+  ]);
 
-    if (accSnap.empty) {
-      for (const acc of DEFAULT_ACCOUNTS) {
-        const docId = `${actor.ownerId.slice(0, 8)}_${acc.id}`;
-        batch.set(
-          doc(db, 'accounts', docId),
-          stripUndefined({
-            ownerId: actor.ownerId,
-            name: acc.name,
-            accountType: acc.accountType,
-            bankName: acc.bankName,
-            openingBalancePaisa: 0,
-            currentBalancePaisa: 0,
-            isActive: true,
-            viewerEmails: [],
-            editorEmails: [],
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          })
-        );
-        hasWrites = true;
-      }
-    }
+  throwIfError(accRes.error, 'seed accounts check');
+  throwIfError(catRes.error, 'seed categories check');
+  throwIfError(prodRes.error, 'seed products check');
 
-    if (catSnap.empty) {
-      for (const cat of DEFAULT_EXPENSE_CATEGORIES) {
-        const parentDocId = `${actor.ownerId.slice(0, 8)}_${cat.id}`;
-        batch.set(doc(db, 'categories', parentDocId), {
-          ownerId: actor.ownerId,
-          kind: 'expense',
-          name: cat.name,
-          nameBn: cat.nameBn,
-          isSystem: true,
-          isActive: true,
-          viewerEmails: [],
-          editorEmails: [],
-          createdAt: serverTimestamp(),
-        });
-        if (cat.subcategories) {
-          for (const sub of cat.subcategories) {
-            const subDocId = `${actor.ownerId.slice(0, 8)}_${sub.id}`;
-            batch.set(doc(db, 'categories', subDocId), {
-              ownerId: actor.ownerId,
-              kind: 'expense',
-              name: sub.name,
-              nameBn: sub.nameBn,
-              parentId: parentDocId,
-              isSystem: true,
-              isActive: true,
-              viewerEmails: [],
-              editorEmails: [],
-              createdAt: serverTimestamp(),
-            });
-          }
+  if (!accRes.data || accRes.data.length === 0) {
+    const accRows = DEFAULT_ACCOUNTS.map((acc) => ({
+      id: `${prefix}_${acc.id}`,
+      owner_id: actor.ownerId,
+      name: acc.name,
+      account_type: acc.accountType,
+      bank_name: acc.bankName ?? null,
+      opening_balance_paisa: 0,
+      current_balance_paisa: 0,
+      is_active: true,
+    }));
+    const { error } = await sb.from('accounts').upsert(accRows, { onConflict: 'id' });
+    throwIfError(error, 'seed accounts insert');
+  }
+
+  if (!catRes.data || catRes.data.length === 0) {
+    const catRows: Record<string, unknown>[] = [];
+    for (const cat of DEFAULT_EXPENSE_CATEGORIES) {
+      const parentId = `${prefix}_${cat.id}`;
+      catRows.push({
+        id: parentId,
+        owner_id: actor.ownerId,
+        kind: 'expense',
+        name: cat.name,
+        name_bn: cat.nameBn,
+        parent_id: null,
+        is_system: true,
+        is_active: true,
+      });
+      if (cat.subcategories) {
+        for (const sub of cat.subcategories) {
+          catRows.push({
+            id: `${prefix}_${sub.id}`,
+            owner_id: actor.ownerId,
+            kind: 'expense',
+            name: sub.name,
+            name_bn: sub.nameBn,
+            parent_id: parentId,
+            is_system: true,
+            is_active: true,
+          });
         }
-        hasWrites = true;
-      }
-
-      for (const cat of DEFAULT_INCOME_CATEGORIES) {
-        const docId = `${actor.ownerId.slice(0, 8)}_${cat.id}`;
-        batch.set(doc(db, 'categories', docId), {
-          ownerId: actor.ownerId,
-          kind: 'income',
-          name: cat.name,
-          nameBn: cat.nameBn,
-          isSystem: true,
-          isActive: true,
-          viewerEmails: [],
-          editorEmails: [],
-          createdAt: serverTimestamp(),
-        });
-        hasWrites = true;
       }
     }
-
-    if (prodSnap.empty) {
-      for (const prod of DEFAULT_GROCERY_PRODUCTS) {
-        const docId = `${actor.ownerId.slice(0, 8)}_${prod.id}`;
-        batch.set(doc(db, 'grocery_products', docId), {
-          ownerId: actor.ownerId,
-          name: prod.name,
-          nameBn: prod.nameBn,
-          parentCategory: prod.parentCategory,
-          defaultUnit: prod.defaultUnit,
-          defaultUnitPricePaisa: prod.defaultUnitPricePaisa,
-          isActive: true,
-          isCustom: false,
-          viewerEmails: [],
-          editorEmails: [],
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-        hasWrites = true;
-      }
+    for (const cat of DEFAULT_INCOME_CATEGORIES) {
+      catRows.push({
+        id: `${prefix}_${cat.id}`,
+        owner_id: actor.ownerId,
+        kind: 'income',
+        name: cat.name,
+        name_bn: cat.nameBn,
+        parent_id: null,
+        is_system: true,
+        is_active: true,
+      });
     }
+    const { error } = await sb.from('categories').upsert(catRows, { onConflict: 'id' });
+    throwIfError(error, 'seed categories insert');
+  }
 
-    if (hasWrites) {
-      await batch.commit();
-    }
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, 'seedDefaultsIfEmpty');
+  if (!prodRes.data || prodRes.data.length === 0) {
+    const prodRows = DEFAULT_GROCERY_PRODUCTS.map((prod) => ({
+      id: `${prefix}_${prod.id}`,
+      owner_id: actor.ownerId,
+      name: prod.name,
+      name_bn: prod.nameBn,
+      parent_category: prod.parentCategory,
+      default_unit: prod.defaultUnit,
+      default_unit_price_paisa: prod.defaultUnitPricePaisa ?? 0,
+      is_active: true,
+      is_custom: false,
+    }));
+    const { error } = await sb.from('grocery_products').upsert(prodRows, { onConflict: 'id' });
+    throwIfError(error, 'seed grocery_products insert');
   }
 }
 
@@ -323,42 +682,25 @@ export async function createFinancialAccount(
     openingBalancePaisa: number;
   }
 ): Promise<string> {
+  const sb = requireSupabase();
   const accountId = generateId('acc');
-  const auditId = generateId('aud');
-  try {
-    const batch = writeBatch(db);
-    batch.set(
-      doc(db, 'accounts', accountId),
-      stripUndefined({
-        ownerId: actor.ownerId,
-        name: input.name.trim(),
-        accountType: input.accountType,
-        bankName: input.bankName?.trim() || undefined,
-        accountNumberMasked: input.accountNumberMasked?.trim() || undefined,
-        openingBalancePaisa: input.openingBalancePaisa,
-        currentBalancePaisa: input.openingBalancePaisa,
-        isActive: true,
-        viewerEmails: actor.viewerEmails ?? [],
-        editorEmails: actor.editorEmails ?? [],
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      })
-    );
-    batch.set(
-      doc(db, 'audit_logs', auditId),
-      buildAuditDoc(
-        actor,
-        'CREATE_ACCOUNT',
-        'accounts',
-        accountId,
-        `নতুন অ্যাকাউন্ট তৈরি: ${input.name}`
-      )
-    );
-    await batch.commit();
-    return accountId;
-  } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, `accounts/${accountId}`);
-  }
+
+  const { error } = await sb.from('accounts').insert({
+    id: accountId,
+    owner_id: actor.ownerId,
+    name: input.name.trim(),
+    account_type: input.accountType,
+    bank_name: input.bankName?.trim() || null,
+    account_number_masked: input.accountNumberMasked?.trim() || null,
+    opening_balance_paisa: input.openingBalancePaisa,
+    current_balance_paisa: input.openingBalancePaisa,
+    is_active: true,
+  });
+  throwIfError(error, 'createFinancialAccount');
+
+  await writeAuditLog(actor, 'CREATE_ACCOUNT', 'accounts', accountId, `নতুন অ্যাকাউন্ট তৈরি: ${input.name}`);
+  emitLedgerChanged();
+  return accountId;
 }
 
 export async function transferBetweenAccounts(
@@ -379,92 +721,64 @@ export async function transferBetweenAccounts(
     throw new Error('ট্রান্সফার পরিমাণ শূন্যের বেশি হতে হবে।');
   }
 
+  const sb = requireSupabase();
   const transferId = generateId('trf');
-  const movOutId = generateId('mov');
-  const movInId = generateId('mov');
-  const auditId = generateId('aud');
   const idempotencyKey = input.idempotencyKey ?? generateIdempotencyKey('transfer');
 
-  try {
-    await runTransaction(db, async (tx) => {
-      const fromRef = doc(db, 'accounts', input.fromAccountId);
-      const toRef = doc(db, 'accounts', input.toAccountId);
-      const [fromSnap, toSnap] = await Promise.all([tx.get(fromRef), tx.get(toRef)]);
+  const { data: accountsData, error: accErr } = await sb
+    .from('accounts')
+    .select('id, name')
+    .in('id', [input.fromAccountId, input.toAccountId])
+    .eq('owner_id', actor.ownerId);
+  throwIfError(accErr, 'transfer accounts check');
+  const fromAcc = accountsData?.find((a) => a.id === input.fromAccountId);
+  const toAcc = accountsData?.find((a) => a.id === input.toAccountId);
+  if (!fromAcc || !toAcc) throw new Error('অ্যাকাউন্ট পাওয়া যায়নি।');
 
-      if (!fromSnap.exists() || !toSnap.exists()) {
-        throw new Error('অ্যাকাউন্ট পাওয়া যায়নি।');
-      }
+  const { error: trfErr } = await sb.from('account_transfers').insert({
+    id: transferId,
+    owner_id: actor.ownerId,
+    from_account_id: input.fromAccountId,
+    to_account_id: input.toAccountId,
+    amount_paisa: input.amountPaisa,
+    transfer_type: 'transfer',
+    occurred_at: input.occurredAt,
+    notes: input.notes?.trim() || null,
+    idempotency_key: idempotencyKey,
+  });
+  throwIfError(trfErr, 'account_transfers insert');
 
-      const fromAcc = fromSnap.data() as FinancialAccount;
-      const toAcc = toSnap.data() as FinancialAccount;
-      const newFromBal = fromAcc.currentBalancePaisa - input.amountPaisa;
-      const newToBal = toAcc.currentBalancePaisa + input.amountPaisa;
+  await applyAccountDelta({
+    ownerId: actor.ownerId,
+    accountId: input.fromAccountId,
+    deltaPaisa: -input.amountPaisa,
+    movementType: 'internal_transfer_out',
+    referenceModule: 'account_transfers',
+    referenceId: transferId,
+    occurredAt: input.occurredAt,
+    description: `ট্রান্সফার → ${toAcc.name}`,
+  });
 
-      tx.update(fromRef, { currentBalancePaisa: newFromBal, updatedAt: serverTimestamp() });
-      tx.update(toRef, { currentBalancePaisa: newToBal, updatedAt: serverTimestamp() });
+  await applyAccountDelta({
+    ownerId: actor.ownerId,
+    accountId: input.toAccountId,
+    deltaPaisa: input.amountPaisa,
+    movementType: 'internal_transfer_in',
+    referenceModule: 'account_transfers',
+    referenceId: transferId,
+    occurredAt: input.occurredAt,
+    description: `ট্রান্সফার ← ${fromAcc.name}`,
+  });
 
-      tx.set(
-        doc(db, 'account_transfers', transferId),
-        stripUndefined({
-          ownerId: actor.ownerId,
-          fromAccountId: input.fromAccountId,
-          toAccountId: input.toAccountId,
-          amountPaisa: input.amountPaisa,
-          transferType: 'transfer',
-          occurredAt: input.occurredAt,
-          notes: input.notes?.trim() || undefined,
-          idempotencyKey,
-          viewerEmails: [],
-          createdAt: serverTimestamp(),
-        })
-      );
-
-      tx.set(doc(db, 'account_movements', movOutId), {
-        ownerId: actor.ownerId,
-        accountId: input.fromAccountId,
-        movementType: 'internal_transfer_out',
-        direction: 'debit',
-        amountPaisa: input.amountPaisa,
-        balanceAfterPaisa: newFromBal,
-        referenceModule: 'account_transfers',
-        referenceId: transferId,
-        occurredAt: input.occurredAt,
-        description: `ট্রান্সফার → ${toAcc.name}`,
-        viewerEmails: [],
-        createdAt: serverTimestamp(),
-      });
-
-      tx.set(doc(db, 'account_movements', movInId), {
-        ownerId: actor.ownerId,
-        accountId: input.toAccountId,
-        movementType: 'internal_transfer_in',
-        direction: 'credit',
-        amountPaisa: input.amountPaisa,
-        balanceAfterPaisa: newToBal,
-        referenceModule: 'account_transfers',
-        referenceId: transferId,
-        occurredAt: input.occurredAt,
-        description: `ট্রান্সফার ← ${fromAcc.name}`,
-        viewerEmails: [],
-        createdAt: serverTimestamp(),
-      });
-
-      tx.set(
-        doc(db, 'audit_logs', auditId),
-        buildAuditDoc(
-          actor,
-          'ACCOUNT_TRANSFER',
-          'accounts',
-          transferId,
-          `অ্যাকাউন্ট ট্রান্সফার: ${fromAcc.name} → ${toAcc.name}`
-        )
-      );
-    });
-
-    return transferId;
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `account_transfers/${transferId}`);
-  }
+  await writeAuditLog(
+    actor,
+    'ACCOUNT_TRANSFER',
+    'accounts',
+    transferId,
+    `অ্যাকাউন্ট ট্রান্সফার: ${fromAcc.name} → ${toAcc.name}`
+  );
+  emitLedgerChanged();
+  return transferId;
 }
 
 export async function adjustAccountBalance(
@@ -478,57 +792,37 @@ export async function adjustAccountBalance(
   }
 ): Promise<string> {
   if (input.amountPaisa <= 0) throw new Error('পরিমাণ শূন্যের বেশি হতে হবে।');
+  const sb = requireSupabase();
   const transferId = generateId('adj');
-  const movId = generateId('mov');
-  const auditId = generateId('aud');
 
-  try {
-    await runTransaction(db, async (tx) => {
-      const accRef = doc(db, 'accounts', input.accountId);
-      const accSnap = await tx.get(accRef);
-      if (!accSnap.exists()) throw new Error('অ্যাকাউন্ট পাওয়া যায়নি।');
-      const acc = accSnap.data() as FinancialAccount;
-      const newBal =
-        input.direction === 'credit'
-          ? acc.currentBalancePaisa + input.amountPaisa
-          : acc.currentBalancePaisa - input.amountPaisa;
+  const delta = input.direction === 'credit' ? input.amountPaisa : -input.amountPaisa;
+  const { accountName } = await applyAccountDelta({
+    ownerId: actor.ownerId,
+    accountId: input.accountId,
+    deltaPaisa: delta,
+    movementType: 'balance_adjustment',
+    referenceModule: 'account_transfers',
+    referenceId: transferId,
+    occurredAt: input.occurredAt,
+    description: `সমন্বয়: ${input.notes.trim()}`,
+  });
 
-      tx.update(accRef, { currentBalancePaisa: newBal, updatedAt: serverTimestamp() });
-      tx.set(doc(db, 'account_transfers', transferId), {
-        ownerId: actor.ownerId,
-        fromAccountId: input.accountId,
-        toAccountId: input.accountId,
-        amountPaisa: input.amountPaisa,
-        transferType: 'adjustment',
-        occurredAt: input.occurredAt,
-        notes: input.notes.trim(),
-        idempotencyKey: generateIdempotencyKey('adj'),
-        viewerEmails: [],
-        createdAt: serverTimestamp(),
-      });
-      tx.set(doc(db, 'account_movements', movId), {
-        ownerId: actor.ownerId,
-        accountId: input.accountId,
-        movementType: 'balance_adjustment',
-        direction: input.direction,
-        amountPaisa: input.amountPaisa,
-        balanceAfterPaisa: newBal,
-        referenceModule: 'account_transfers',
-        referenceId: transferId,
-        occurredAt: input.occurredAt,
-        description: `সমন্বয়: ${input.notes.trim()}`,
-        viewerEmails: [],
-        createdAt: serverTimestamp(),
-      });
-      tx.set(
-        doc(db, 'audit_logs', auditId),
-        buildAuditDoc(actor, 'ADJUST_BALANCE', 'accounts', transferId, `ব্যালেন্স সমন্বয়: ${acc.name}`)
-      );
-    });
-    return transferId;
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `accounts/${input.accountId}`);
-  }
+  const { error } = await sb.from('account_transfers').insert({
+    id: transferId,
+    owner_id: actor.ownerId,
+    from_account_id: input.accountId,
+    to_account_id: input.accountId,
+    amount_paisa: input.amountPaisa,
+    transfer_type: 'adjustment',
+    occurred_at: input.occurredAt,
+    notes: input.notes.trim(),
+    idempotency_key: generateIdempotencyKey('adj'),
+  });
+  throwIfError(error, 'adjustAccountBalance insert');
+
+  await writeAuditLog(actor, 'ADJUST_BALANCE', 'accounts', transferId, `ব্যালেন্স সমন্বয়: ${accountName}`);
+  emitLedgerChanged();
+  return transferId;
 }
 
 export async function closeMonthSnapshot(
@@ -541,37 +835,31 @@ export async function closeMonthSnapshot(
     notes?: string;
   }
 ): Promise<string> {
+  const sb = requireSupabase();
   const closingId = `${actor.ownerId.slice(0, 8)}_${input.monthKey.replace('-', '_')}`;
-  const auditId = generateId('aud');
   const snapshots: MonthlyClosingSnapshot[] = input.accounts.map((a) => ({
     accountId: a.id,
     accountName: a.name,
     balancePaisa: a.currentBalancePaisa,
   }));
-  try {
-    const batch = writeBatch(db);
-    batch.set(
-      doc(db, 'monthly_closings', closingId),
-      stripUndefined({
-        ownerId: actor.ownerId,
-        monthKey: input.monthKey,
-        totalPersonalAssetsPaisa: input.totalPersonalAssetsPaisa,
-        totalCustodialPaisa: input.totalCustodialPaisa,
-        accountSnapshots: snapshots,
-        notes: input.notes?.trim() || undefined,
-        viewerEmails: [],
-        createdAt: serverTimestamp(),
-      })
-    );
-    batch.set(
-      doc(db, 'audit_logs', auditId),
-      buildAuditDoc(actor, 'MONTH_CLOSING', 'accounts', closingId, `মাস ক্লোজিং: ${input.monthKey}`)
-    );
-    await batch.commit();
-    return closingId;
-  } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, `monthly_closings/${closingId}`);
-  }
+
+  const { error } = await sb.from('monthly_closings').upsert(
+    {
+      id: closingId,
+      owner_id: actor.ownerId,
+      month_key: input.monthKey,
+      total_personal_assets_paisa: input.totalPersonalAssetsPaisa,
+      total_custodial_paisa: input.totalCustodialPaisa,
+      account_snapshots: snapshots,
+      notes: input.notes?.trim() || null,
+    },
+    { onConflict: 'id' }
+  );
+  throwIfError(error, 'closeMonthSnapshot');
+
+  await writeAuditLog(actor, 'MONTH_CLOSING', 'accounts', closingId, `মাস ক্লোজিং: ${input.monthKey}`);
+  emitLedgerChanged();
+  return closingId;
 }
 
 // ---------- PERSONAL CATEGORIES & TRANSACTIONS ----------
@@ -585,40 +873,30 @@ export async function createCustomCategory(
     parentId?: string;
   }
 ): Promise<string> {
+  const sb = requireSupabase();
   const categoryId = generateId('cat');
-  const auditId = generateId('aud');
-  try {
-    const batch = writeBatch(db);
-    batch.set(
-      doc(db, 'categories', categoryId),
-      stripUndefined({
-        ownerId: actor.ownerId,
-        kind: input.kind,
-        name: input.name.trim(),
-        nameBn: input.nameBn.trim() || input.name.trim(),
-        parentId: input.parentId || undefined,
-        isSystem: false,
-        isActive: true,
-        viewerEmails: actor.viewerEmails ?? [],
-        editorEmails: actor.editorEmails ?? [],
-        createdAt: serverTimestamp(),
-      })
-    );
-    batch.set(
-      doc(db, 'audit_logs', auditId),
-      buildAuditDoc(
-        actor,
-        'CREATE_CATEGORY',
-        'personal',
-        categoryId,
-        `নতুন ${input.kind === 'income' ? 'আয়' : 'ব্যয়'} ক্যাটাগরি: ${input.nameBn}`
-      )
-    );
-    await batch.commit();
-    return categoryId;
-  } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, `categories/${categoryId}`);
-  }
+
+  const { error } = await sb.from('categories').insert({
+    id: categoryId,
+    owner_id: actor.ownerId,
+    kind: input.kind,
+    name: input.name.trim(),
+    name_bn: input.nameBn.trim() || input.name.trim(),
+    parent_id: input.parentId || null,
+    is_system: false,
+    is_active: true,
+  });
+  throwIfError(error, 'createCustomCategory');
+
+  await writeAuditLog(
+    actor,
+    'CREATE_CATEGORY',
+    'personal',
+    categoryId,
+    `নতুন ${input.kind === 'income' ? 'আয়' : 'ব্যয়'} ক্যাটাগরি: ${input.nameBn}`
+  );
+  emitLedgerChanged();
+  return categoryId;
 }
 
 export async function createPersonalTransaction(
@@ -642,85 +920,57 @@ export async function createPersonalTransaction(
   }
 ): Promise<string> {
   if (input.amountPaisa <= 0) throw new Error('পরিমাণ শূন্যের বেশি হতে হবে।');
+  const sb = requireSupabase();
   const txId = generateId('ptx');
-  const movId = generateId('mov');
-  const auditId = generateId('aud');
   const monthKey = getDhakaMonthKey(input.occurredAt);
   const idempotencyKey = input.idempotencyKey ?? generateIdempotencyKey('ptx');
 
-  try {
-    await runTransaction(db, async (tx) => {
-      const accRef = doc(db, 'accounts', input.accountId);
-      const accSnap = await tx.get(accRef);
-      if (!accSnap.exists()) throw new Error('অ্যাকাউন্ট পাওয়া যায়নি।');
-      const acc = accSnap.data() as FinancialAccount;
-      const delta = input.type === 'income' ? input.amountPaisa : -input.amountPaisa;
-      const newBal = acc.currentBalancePaisa + delta;
+  const { error } = await sb.from('personal_transactions').insert({
+    id: txId,
+    owner_id: actor.ownerId,
+    type: input.type,
+    amount_paisa: input.amountPaisa,
+    occurred_at: input.occurredAt,
+    month_key: monthKey,
+    category_id: input.categoryId,
+    category_name: input.categoryName,
+    subcategory_id: input.subcategoryId || null,
+    subcategory_name: input.subcategoryName || null,
+    account_id: input.accountId,
+    description: input.description.trim(),
+    source_or_payer: input.sourceOrPayer?.trim() || null,
+    location: input.location?.trim() || null,
+    beneficiary: input.beneficiary?.trim() || null,
+    attachment_name: input.attachmentName?.trim() || null,
+    trip_id: input.tripId || null,
+    is_reversal: false,
+    idempotency_key: idempotencyKey,
+  });
+  throwIfError(error, 'createPersonalTransaction');
 
-      tx.update(accRef, { currentBalancePaisa: newBal, updatedAt: serverTimestamp() });
+  const delta = input.type === 'income' ? input.amountPaisa : -input.amountPaisa;
+  await applyAccountDelta({
+    ownerId: actor.ownerId,
+    accountId: input.accountId,
+    deltaPaisa: delta,
+    movementType: input.type === 'income' ? 'personal_income' : 'personal_expense',
+    referenceModule: 'personal_transactions',
+    referenceId: txId,
+    occurredAt: input.occurredAt,
+    description: `${input.categoryName}: ${input.description || 'ব্যক্তিগত লেনদেন'}`,
+  });
 
-      tx.set(
-        doc(db, 'personal_transactions', txId),
-        stripUndefined({
-          ownerId: actor.ownerId,
-          type: input.type,
-          amountPaisa: input.amountPaisa,
-          occurredAt: input.occurredAt,
-          monthKey,
-          categoryId: input.categoryId,
-          categoryName: input.categoryName,
-          subcategoryId: input.subcategoryId || undefined,
-          subcategoryName: input.subcategoryName || undefined,
-          accountId: input.accountId,
-          description: input.description.trim(),
-          sourceOrPayer: input.sourceOrPayer?.trim() || undefined,
-          location: input.location?.trim() || undefined,
-          beneficiary: input.beneficiary?.trim() || undefined,
-          attachmentName: input.attachmentName?.trim() || undefined,
-          tripId: input.tripId || undefined,
-          isReversal: false,
-          idempotencyKey,
-          viewerEmails: actor.viewerEmails ?? [],
-          editorEmails: actor.editorEmails ?? [],
-          createdAt: serverTimestamp(),
-        })
-      );
-
-      tx.set(doc(db, 'account_movements', movId), {
-        ownerId: actor.ownerId,
-        accountId: input.accountId,
-        movementType: input.type === 'income' ? 'personal_income' : 'personal_expense',
-        direction: input.type === 'income' ? 'credit' : 'debit',
-        amountPaisa: input.amountPaisa,
-        balanceAfterPaisa: newBal,
-        referenceModule: 'personal_transactions',
-        referenceId: txId,
-        occurredAt: input.occurredAt,
-        description: `${input.categoryName}: ${input.description || 'ব্যক্তিগত লেনদেন'}`,
-        viewerEmails: [],
-        createdAt: serverTimestamp(),
-      });
-
-      tx.set(
-        doc(db, 'audit_logs', auditId),
-        buildAuditDoc(
-          actor,
-          input.type === 'income' ? 'CREATE_INCOME' : 'CREATE_EXPENSE',
-          'personal',
-          txId,
-          `${input.type === 'income' ? 'ব্যক্তিগত আয়' : 'ব্যক্তিগত খরচ'} (${input.categoryName})`
-        )
-      );
-    });
-    return txId;
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `personal_transactions/${txId}`);
-  }
+  await writeAuditLog(
+    actor,
+    input.type === 'income' ? 'CREATE_INCOME' : 'CREATE_EXPENSE',
+    'personal',
+    txId,
+    `${input.type === 'income' ? 'ব্যক্তিগত আয়' : 'ব্যক্তিগত খরচ'} (${input.categoryName})`
+  );
+  emitLedgerChanged();
+  return txId;
 }
 
-/**
- * Reverses an existing personal transaction without silently deleting it (Section 18 Rule 6-7).
- */
 export async function reversePersonalTransaction(
   actor: ActorContext,
   original: PersonalTransaction,
@@ -729,70 +979,44 @@ export async function reversePersonalTransaction(
   if (original.isReversal) {
     throw new Error('রিভার্সাল এন্ট্রি পুনরায় রিভার্স করা যাবে না।');
   }
+  const sb = requireSupabase();
   const revId = generateId('rev');
-  const movId = generateId('mov');
-  const auditId = generateId('aud');
   const nowIso = getDhakaNowIso();
 
-  try {
-    await runTransaction(db, async (tx) => {
-      const accRef = doc(db, 'accounts', original.accountId);
-      const accSnap = await tx.get(accRef);
-      if (!accSnap.exists()) throw new Error('অ্যাকাউন্ট পাওয়া যায়নি।');
-      const acc = accSnap.data() as FinancialAccount;
-      // Reversal restores the opposite balance effect
-      const delta = original.type === 'income' ? -original.amountPaisa : original.amountPaisa;
-      const newBal = acc.currentBalancePaisa + delta;
+  const { error } = await sb.from('personal_transactions').insert({
+    id: revId,
+    owner_id: actor.ownerId,
+    type: original.type,
+    amount_paisa: original.amountPaisa,
+    occurred_at: nowIso,
+    month_key: original.monthKey,
+    category_id: original.categoryId,
+    category_name: original.categoryName,
+    subcategory_id: original.subcategoryId || null,
+    subcategory_name: original.subcategoryName || null,
+    account_id: original.accountId,
+    description: `রিভার্সাল (${original.description}): ${reason}`,
+    is_reversal: true,
+    reverses_transaction_id: original.id,
+    idempotency_key: `rev_${original.id}`,
+  });
+  throwIfError(error, 'reversePersonalTransaction');
 
-      tx.update(accRef, { currentBalancePaisa: newBal, updatedAt: serverTimestamp() });
+  const delta = original.type === 'income' ? -original.amountPaisa : original.amountPaisa;
+  await applyAccountDelta({
+    ownerId: actor.ownerId,
+    accountId: original.accountId,
+    deltaPaisa: delta,
+    movementType: 'personal_reversal',
+    referenceModule: 'personal_transactions',
+    referenceId: revId,
+    occurredAt: nowIso,
+    description: `রিভার্সাল: ${original.categoryName}`,
+  });
 
-      tx.set(
-        doc(db, 'personal_transactions', revId),
-        stripUndefined({
-          ownerId: actor.ownerId,
-          type: original.type,
-          amountPaisa: original.amountPaisa,
-          occurredAt: nowIso,
-          monthKey: original.monthKey,
-          categoryId: original.categoryId,
-          categoryName: original.categoryName,
-          subcategoryId: original.subcategoryId,
-          subcategoryName: original.subcategoryName,
-          accountId: original.accountId,
-          description: `রিভার্সাল (${original.description}): ${reason}`,
-          isReversal: true,
-          reversesTransactionId: original.id,
-          idempotencyKey: `rev_${original.id}`,
-          viewerEmails: actor.viewerEmails ?? [],
-          editorEmails: actor.editorEmails ?? [],
-          createdAt: serverTimestamp(),
-        })
-      );
-
-      tx.set(doc(db, 'account_movements', movId), {
-        ownerId: actor.ownerId,
-        accountId: original.accountId,
-        movementType: 'personal_reversal',
-        direction: delta >= 0 ? 'credit' : 'debit',
-        amountPaisa: original.amountPaisa,
-        balanceAfterPaisa: newBal,
-        referenceModule: 'personal_transactions',
-        referenceId: revId,
-        occurredAt: nowIso,
-        description: `রিভার্সাল: ${original.categoryName}`,
-        viewerEmails: [],
-        createdAt: serverTimestamp(),
-      });
-
-      tx.set(
-        doc(db, 'audit_logs', auditId),
-        buildAuditDoc(actor, 'REVERSE_TRANSACTION', 'personal', revId, `লেনদেন রিভার্সাল: ${original.id}`)
-      );
-    });
-    return revId;
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `personal_transactions/${revId}`);
-  }
+  await writeAuditLog(actor, 'REVERSE_TRANSACTION', 'personal', revId, `লেনদেন রিভার্সাল: ${original.id}`);
+  emitLedgerChanged();
+  return revId;
 }
 
 // ---------- TRIP MANAGEMENT ----------
@@ -810,37 +1034,27 @@ export async function createTrip(
     notes?: string;
   }
 ): Promise<string> {
+  const sb = requireSupabase();
   const tripId = generateId('trp');
-  const auditId = generateId('aud');
-  try {
-    const batch = writeBatch(db);
-    batch.set(
-      doc(db, 'trips', tripId),
-      stripUndefined({
-        ownerId: actor.ownerId,
-        name: input.name.trim(),
-        destination: input.destination.trim(),
-        country: input.country.trim(),
-        city: input.city.trim(),
-        startDate: input.startDate,
-        endDate: input.endDate,
-        transportType: input.transportType,
-        totalExpensePaisa: 0,
-        notes: input.notes?.trim() || undefined,
-        viewerEmails: [],
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      })
-    );
-    batch.set(
-      doc(db, 'audit_logs', auditId),
-      buildAuditDoc(actor, 'CREATE_TRIP', 'trips', tripId, `নতুন ট্রিপ: ${input.name}`)
-    );
-    await batch.commit();
-    return tripId;
-  } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, `trips/${tripId}`);
-  }
+
+  const { error } = await sb.from('trips').insert({
+    id: tripId,
+    owner_id: actor.ownerId,
+    name: input.name.trim(),
+    destination: input.destination.trim(),
+    country: input.country.trim(),
+    city: input.city.trim(),
+    start_date: input.startDate,
+    end_date: input.endDate,
+    transport_type: input.transportType,
+    total_expense_paisa: 0,
+    notes: input.notes?.trim() || null,
+  });
+  throwIfError(error, 'createTrip');
+
+  await writeAuditLog(actor, 'CREATE_TRIP', 'trips', tripId, `নতুন ট্রিপ: ${input.name}`);
+  emitLedgerChanged();
+  return tripId;
 }
 
 export async function addTripExpense(
@@ -855,87 +1069,79 @@ export async function addTripExpense(
   }
 ): Promise<string> {
   if (input.amountPaisa <= 0) throw new Error('খরচের পরিমাণ শূন্যের বেশি হতে হবে।');
+  const sb = requireSupabase();
   const expId = generateId('texp');
   const ptxId = generateId('ptx');
-  const movId = generateId('mov');
-  const auditId = generateId('aud');
 
-  try {
-    await runTransaction(db, async (tx) => {
-      const tripRef = doc(db, 'trips', input.tripId);
-      const accRef = doc(db, 'accounts', input.accountId);
-      const [tripSnap, accSnap] = await Promise.all([tx.get(tripRef), tx.get(accRef)]);
-      if (!tripSnap.exists() || !accSnap.exists()) throw new Error('ট্রিপ বা অ্যাকাউন্ট পাওয়া যায়নি।');
-      const trip = tripSnap.data() as Trip;
-      const acc = accSnap.data() as FinancialAccount;
+  const { data: tripData, error: tripErr } = await sb
+    .from('trips')
+    .select('*')
+    .eq('id', input.tripId)
+    .eq('owner_id', actor.ownerId)
+    .single();
+  throwIfError(tripErr, 'trip fetch');
+  if (!tripData) throw new Error('ট্রিপ পাওয়া যায়নি।');
+  const trip = mapTripRow(tripData);
 
-      const newTripTotal = trip.totalExpensePaisa + input.amountPaisa;
-      const newBal = acc.currentBalancePaisa - input.amountPaisa;
+  const newTripTotal = trip.totalExpensePaisa + input.amountPaisa;
+  const { error: updTripErr } = await sb
+    .from('trips')
+    .update({ total_expense_paisa: newTripTotal, updated_at: new Date().toISOString() })
+    .eq('id', input.tripId)
+    .eq('owner_id', actor.ownerId);
+  throwIfError(updTripErr, 'trip update');
 
-      tx.update(tripRef, { totalExpensePaisa: newTripTotal, updatedAt: serverTimestamp() });
-      tx.update(accRef, { currentBalancePaisa: newBal, updatedAt: serverTimestamp() });
+  const prefix = actor.ownerId.slice(0, 8);
+  const travelCategoryId =
+    trip.country.toLowerCase() === 'bangladesh' || trip.country === 'বাংলাদেশ'
+      ? `${prefix}_cat_exp_domestic_travel`
+      : `${prefix}_cat_exp_intl_travel`;
 
-      const travelCategoryId =
-        trip.country.toLowerCase() === 'bangladesh' || trip.country === 'বাংলাদেশ'
-          ? 'cat_exp_domestic_travel'
-          : 'cat_exp_intl_travel';
+  const { error: expErr } = await sb.from('trip_expenses').insert({
+    id: expId,
+    owner_id: actor.ownerId,
+    trip_id: input.tripId,
+    category: input.category,
+    amount_paisa: input.amountPaisa,
+    account_id: input.accountId,
+    occurred_at: input.occurredAt,
+    description: input.description.trim(),
+    linked_personal_tx_id: ptxId,
+  });
+  throwIfError(expErr, 'trip_expenses insert');
 
-      tx.set(doc(db, 'trip_expenses', expId), {
-        ownerId: actor.ownerId,
-        tripId: input.tripId,
-        category: input.category,
-        amountPaisa: input.amountPaisa,
-        accountId: input.accountId,
-        occurredAt: input.occurredAt,
-        description: input.description.trim(),
-        linkedPersonalTxId: ptxId,
-        viewerEmails: [],
-        createdAt: serverTimestamp(),
-      });
+  const { error: ptxErr } = await sb.from('personal_transactions').insert({
+    id: ptxId,
+    owner_id: actor.ownerId,
+    type: 'expense',
+    amount_paisa: input.amountPaisa,
+    occurred_at: input.occurredAt,
+    month_key: getDhakaMonthKey(input.occurredAt),
+    category_id: travelCategoryId,
+    category_name: `${trip.name} (${input.category})`,
+    account_id: input.accountId,
+    description: input.description.trim() || `${trip.destination} — ${input.category}`,
+    location: `${trip.city}, ${trip.country}`,
+    trip_id: input.tripId,
+    is_reversal: false,
+    idempotency_key: `trip_${expId}`,
+  });
+  throwIfError(ptxErr, 'trip linked personal_transaction');
 
-      tx.set(doc(db, 'personal_transactions', ptxId), {
-        ownerId: actor.ownerId,
-        type: 'expense',
-        amountPaisa: input.amountPaisa,
-        occurredAt: input.occurredAt,
-        monthKey: getDhakaMonthKey(input.occurredAt),
-        categoryId: travelCategoryId,
-        categoryName: `${trip.name} (${input.category})`,
-        accountId: input.accountId,
-        description: input.description.trim() || `${trip.destination} — ${input.category}`,
-        location: `${trip.city}, ${trip.country}`,
-        tripId: input.tripId,
-        isReversal: false,
-        idempotencyKey: `trip_${expId}`,
-        viewerEmails: [],
-        editorEmails: [],
-        createdAt: serverTimestamp(),
-      });
+  await applyAccountDelta({
+    ownerId: actor.ownerId,
+    accountId: input.accountId,
+    deltaPaisa: -input.amountPaisa,
+    movementType: 'trip_expense',
+    referenceModule: 'trips',
+    referenceId: expId,
+    occurredAt: input.occurredAt,
+    description: `ভ্রমণ খরচ (${trip.name}): ${input.category}`,
+  });
 
-      tx.set(doc(db, 'account_movements', movId), {
-        ownerId: actor.ownerId,
-        accountId: input.accountId,
-        movementType: 'trip_expense',
-        direction: 'debit',
-        amountPaisa: input.amountPaisa,
-        balanceAfterPaisa: newBal,
-        referenceModule: 'trips',
-        referenceId: expId,
-        occurredAt: input.occurredAt,
-        description: `ভ্রমণ খরচ (${trip.name}): ${input.category}`,
-        viewerEmails: [],
-        createdAt: serverTimestamp(),
-      });
-
-      tx.set(
-        doc(db, 'audit_logs', auditId),
-        buildAuditDoc(actor, 'ADD_TRIP_EXPENSE', 'trips', expId, `ট্রিপ খরচ: ${trip.name}`)
-      );
-    });
-    return expId;
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `trip_expenses/${expId}`);
-  }
+  await writeAuditLog(actor, 'ADD_TRIP_EXPENSE', 'trips', expId, `ট্রিপ খরচ: ${trip.name}`);
+  emitLedgerChanged();
+  return expId;
 }
 
 // ---------- HOUSEHOLD GROCERY ACCOUNTING & SETTLEMENT ----------
@@ -950,51 +1156,39 @@ export async function createGroceryProduct(
     defaultUnitPricePaisa?: number;
   }
 ): Promise<string> {
+  const sb = requireSupabase();
   const prodId = generateId('prod');
-  const auditId = generateId('aud');
-  try {
-    const batch = writeBatch(db);
-    batch.set(
-      doc(db, 'grocery_products', prodId),
-      stripUndefined({
-        ownerId: actor.ownerId,
-        name: input.name.trim(),
-        nameBn: input.nameBn.trim() || input.name.trim(),
-        parentCategory: input.parentCategory,
-        defaultUnit: input.defaultUnit,
-        defaultUnitPricePaisa: input.defaultUnitPricePaisa ?? 0,
-        isActive: true,
-        isCustom: true,
-        viewerEmails: actor.viewerEmails ?? [],
-        editorEmails: actor.editorEmails ?? [],
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      })
-    );
-    batch.set(
-      doc(db, 'audit_logs', auditId),
-      buildAuditDoc(actor, 'CREATE_PRODUCT', 'grocery', prodId, `নতুন বাজার পণ্য: ${input.nameBn}`)
-    );
-    await batch.commit();
-    return prodId;
-  } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, `grocery_products/${prodId}`);
-  }
+
+  const { error } = await sb.from('grocery_products').insert({
+    id: prodId,
+    owner_id: actor.ownerId,
+    name: input.name.trim(),
+    name_bn: input.nameBn.trim() || input.name.trim(),
+    parent_category: input.parentCategory,
+    default_unit: input.defaultUnit,
+    default_unit_price_paisa: input.defaultUnitPricePaisa ?? 0,
+    is_active: true,
+    is_custom: true,
+  });
+  throwIfError(error, 'createGroceryProduct');
+
+  await writeAuditLog(actor, 'CREATE_PRODUCT', 'grocery', prodId, `নতুন বাজার পণ্য: ${input.nameBn}`);
+  emitLedgerChanged();
+  return prodId;
 }
 
 export async function toggleGroceryProductStatus(
   product: GroceryProduct,
   isActive: boolean
 ): Promise<void> {
-  try {
-    await setDoc(
-      doc(db, 'grocery_products', product.id),
-      { isActive, updatedAt: serverTimestamp() },
-      { merge: true }
-    );
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, `grocery_products/${product.id}`);
-  }
+  const sb = requireSupabase();
+  const { error } = await sb
+    .from('grocery_products')
+    .update({ is_active: isActive, updated_at: new Date().toISOString() })
+    .eq('id', product.id)
+    .eq('owner_id', product.ownerId);
+  throwIfError(error, 'toggleGroceryProductStatus');
+  emitLedgerChanged();
 }
 
 export async function recordGroceryPurchase(
@@ -1017,102 +1211,85 @@ export async function recordGroceryPurchase(
   const totalAmountPaisa = computedItems.reduce((s, i) => s + i.lineTotalPaisa, 0);
   if (totalAmountPaisa <= 0) throw new Error('মোট ক্রয়মূল্য শূন্যের বেশি হতে হবে।');
 
+  const sb = requireSupabase();
   const purchaseId = generateId('gp');
-  const movId = generateId('mov');
-  const auditId = generateId('aud');
   const monthKey = getDhakaMonthKey(input.purchasedAt);
   const settlementId = `${actor.ownerId.slice(0, 8)}_settle_${monthKey.replace('-', '_')}`;
 
-  try {
-    await runTransaction(db, async (tx) => {
-      const accRef = doc(db, 'accounts', input.accountId);
-      const settleRef = doc(db, 'grocery_settlements', settlementId);
-      const [accSnap, settleSnap] = await Promise.all([tx.get(accRef), tx.get(settleRef)]);
-      if (!accSnap.exists()) throw new Error('পেমেন্ট অ্যাকাউন্ট পাওয়া যায়নি।');
-      const acc = accSnap.data() as FinancialAccount;
-      const newBal = acc.currentBalancePaisa - totalAmountPaisa;
+  const { error: purErr } = await sb.from('grocery_purchases').insert({
+    id: purchaseId,
+    owner_id: actor.ownerId,
+    month_key: monthKey,
+    purchased_at: input.purchasedAt,
+    vendor_name: input.vendorName.trim() || 'স্থানীয় বাজার',
+    account_id: input.accountId,
+    notes: input.notes?.trim() || null,
+    receipt_name: input.receiptName?.trim() || null,
+    total_amount_paisa: totalAmountPaisa,
+    items: computedItems,
+    idempotency_key: input.idempotencyKey ?? generateIdempotencyKey('gp'),
+  });
+  throwIfError(purErr, 'recordGroceryPurchase insert');
 
-      tx.update(accRef, { currentBalancePaisa: newBal, updatedAt: serverTimestamp() });
+  await applyAccountDelta({
+    ownerId: actor.ownerId,
+    accountId: input.accountId,
+    deltaPaisa: -totalAmountPaisa,
+    movementType: 'grocery_purchase',
+    referenceModule: 'grocery_purchases',
+    referenceId: purchaseId,
+    occurredAt: input.purchasedAt,
+    description: `মাসিক বাজার (${input.vendorName || 'বাজার'})`,
+  });
 
-      tx.set(
-        doc(db, 'grocery_purchases', purchaseId),
-        stripUndefined({
-          ownerId: actor.ownerId,
-          monthKey,
-          purchasedAt: input.purchasedAt,
-          vendorName: input.vendorName.trim() || 'স্থানীয় বাজার',
-          accountId: input.accountId,
-          notes: input.notes?.trim() || undefined,
-          receiptName: input.receiptName?.trim() || undefined,
-          totalAmountPaisa,
-          items: computedItems,
-          idempotencyKey: input.idempotencyKey ?? generateIdempotencyKey('gp'),
-          viewerEmails: actor.viewerEmails ?? [],
-          editorEmails: actor.editorEmails ?? [],
-          createdAt: serverTimestamp(),
-        })
-      );
+  // Update or initialize monthly grocery settlement ledger
+  const { data: settleRow, error: settleFetchErr } = await sb
+    .from('grocery_settlements')
+    .select('*')
+    .eq('owner_id', actor.ownerId)
+    .eq('month_key', monthKey)
+    .maybeSingle();
+  throwIfError(settleFetchErr, 'settlement fetch');
 
-      // Update or initialize monthly grocery settlement ledger
-      if (settleSnap.exists()) {
-        const s = settleSnap.data() as GrocerySettlement;
-        const newTotal = s.totalGroceryPaisa + totalAmountPaisa;
-        const remaining = Math.max(0, newTotal + s.previousUnpaidPaisa - s.paidPaisa);
-        const status =
-          remaining === 0 ? 'PAID' : s.paidPaisa > 0 ? 'PARTIALLY_PAID' : 'UNPAID';
-        tx.update(settleRef, {
-          totalGroceryPaisa: newTotal,
-          remainingDuePaisa: remaining,
-          status,
-          updatedAt: serverTimestamp(),
-        });
-      } else {
-        tx.set(settleRef, {
-          ownerId: actor.ownerId,
-          monthKey,
-          totalGroceryPaisa: totalAmountPaisa,
-          previousUnpaidPaisa: 0,
-          paidPaisa: 0,
-          remainingDuePaisa: totalAmountPaisa,
-          status: 'UNPAID',
-          payments: [],
-          viewerEmails: actor.viewerEmails ?? [],
-          editorEmails: actor.editorEmails ?? [],
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      }
-
-      tx.set(doc(db, 'account_movements', movId), {
-        ownerId: actor.ownerId,
-        accountId: input.accountId,
-        movementType: 'grocery_purchase',
-        direction: 'debit',
-        amountPaisa: totalAmountPaisa,
-        balanceAfterPaisa: newBal,
-        referenceModule: 'grocery_purchases',
-        referenceId: purchaseId,
-        occurredAt: input.purchasedAt,
-        description: `মাসিক বাজার (${input.vendorName || 'বাজার'})`,
-        viewerEmails: [],
-        createdAt: serverTimestamp(),
-      });
-
-      tx.set(
-        doc(db, 'audit_logs', auditId),
-        buildAuditDoc(
-          actor,
-          'RECORD_GROCERY',
-          'grocery',
-          purchaseId,
-          `বাজার ক্রয় (${monthKey}): ${computedItems.length}টি পণ্য`
-        )
-      );
+  if (settleRow) {
+    const s = mapGrocerySettlementRow(settleRow);
+    const newTotal = s.totalGroceryPaisa + totalAmountPaisa;
+    const remaining = Math.max(0, newTotal + s.previousUnpaidPaisa - s.paidPaisa);
+    const status = remaining === 0 ? 'PAID' : s.paidPaisa > 0 ? 'PARTIALLY_PAID' : 'UNPAID';
+    const { error: updErr } = await sb
+      .from('grocery_settlements')
+      .update({
+        total_grocery_paisa: newTotal,
+        remaining_due_paisa: remaining,
+        status,
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', s.id);
+    throwIfError(updErr, 'settlement update');
+  } else {
+    const { error: insErr } = await sb.from('grocery_settlements').insert({
+      id: settlementId,
+      owner_id: actor.ownerId,
+      month_key: monthKey,
+      total_grocery_paisa: totalAmountPaisa,
+      previous_unpaid_paisa: 0,
+      paid_paisa: 0,
+      remaining_due_paisa: totalAmountPaisa,
+      status: 'UNPAID',
+      payments: [],
     });
-    return purchaseId;
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `grocery_purchases/${purchaseId}`);
+    throwIfError(insErr, 'settlement insert');
   }
+
+  await writeAuditLog(
+    actor,
+    'RECORD_GROCERY',
+    'grocery',
+    purchaseId,
+    `বাজার ক্রয় (${monthKey}): ${computedItems.length}টি পণ্য`
+  );
+  emitLedgerChanged();
+  return purchaseId;
 }
 
 export async function recordGrocerySettlementPayment(
@@ -1130,101 +1307,87 @@ export async function recordGrocerySettlementPayment(
   }
 ): Promise<string> {
   if (input.amountPaisa <= 0) throw new Error('পেমেন্টের পরিমাণ শূন্যের বেশি হতে হবে।');
+  const sb = requireSupabase();
   const settlementId = `${actor.ownerId.slice(0, 8)}_settle_${input.monthKey.replace('-', '_')}`;
   const paymentId = generateId('gpay');
-  const movId = generateId('mov');
-  const auditId = generateId('aud');
 
-  try {
-    await runTransaction(db, async (tx) => {
-      const accRef = doc(db, 'accounts', input.accountId);
-      const settleRef = doc(db, 'grocery_settlements', settlementId);
-      const [accSnap, settleSnap] = await Promise.all([tx.get(accRef), tx.get(settleRef)]);
-      if (!accSnap.exists()) throw new Error('গ্রহণকারী অ্যাকাউন্ট পাওয়া যায়নি।');
-      const acc = accSnap.data() as FinancialAccount;
-      const newBal = acc.currentBalancePaisa + input.amountPaisa;
-      tx.update(accRef, { currentBalancePaisa: newBal, updatedAt: serverTimestamp() });
+  await applyAccountDelta({
+    ownerId: actor.ownerId,
+    accountId: input.accountId,
+    deltaPaisa: input.amountPaisa,
+    movementType: 'grocery_settlement_received',
+    referenceModule: 'grocery_settlements',
+    referenceId: settlementId,
+    occurredAt: input.paidAt,
+    description: `সোহাগ ভাই বাজার নিষ্পত্তি (${input.monthKey})`,
+  });
 
-      const paymentEntry: GrocerySettlementPayment = stripUndefined({
-        id: paymentId,
-        amountPaisa: input.amountPaisa,
-        paidAt: input.paidAt,
-        accountId: input.accountId,
-        method: input.method,
-        reference: input.reference.trim() || 'Sohag Bhai Settlement',
-        notes: input.notes?.trim() || undefined,
-      });
+  const paymentEntry: GrocerySettlementPayment = {
+    id: paymentId,
+    amountPaisa: input.amountPaisa,
+    paidAt: input.paidAt,
+    accountId: input.accountId,
+    method: input.method,
+    reference: input.reference.trim() || 'Sohag Bhai Settlement',
+    ...(input.notes?.trim() ? { notes: input.notes.trim() } : {}),
+  };
 
-      if (settleSnap.exists()) {
-        const s = settleSnap.data() as GrocerySettlement;
-        const totalGrocery = Math.max(s.totalGroceryPaisa, input.totalGroceryPaisaForMonth);
-        const prevUnpaid = input.previousUnpaidPaisa ?? s.previousUnpaidPaisa;
-        const newPaid = s.paidPaisa + input.amountPaisa;
-        const remaining = Math.max(0, totalGrocery + prevUnpaid - newPaid);
-        const status = remaining === 0 ? 'PAID' : newPaid > 0 ? 'PARTIALLY_PAID' : 'UNPAID';
-        tx.update(settleRef, {
-          totalGroceryPaisa: totalGrocery,
-          previousUnpaidPaisa: prevUnpaid,
-          paidPaisa: newPaid,
-          remainingDuePaisa: remaining,
-          status,
-          payments: [...s.payments, paymentEntry],
-          updatedAt: serverTimestamp(),
-        });
-      } else {
-        const prevUnpaid = input.previousUnpaidPaisa ?? 0;
-        const remaining = Math.max(
-          0,
-          input.totalGroceryPaisaForMonth + prevUnpaid - input.amountPaisa
-        );
-        const status = remaining === 0 ? 'PAID' : 'PARTIALLY_PAID';
-        tx.set(settleRef, {
-          ownerId: actor.ownerId,
-          monthKey: input.monthKey,
-          totalGroceryPaisa: input.totalGroceryPaisaForMonth,
-          previousUnpaidPaisa: prevUnpaid,
-          paidPaisa: input.amountPaisa,
-          remainingDuePaisa: remaining,
-          status,
-          payments: [paymentEntry],
-          viewerEmails: actor.viewerEmails ?? [],
-          editorEmails: actor.editorEmails ?? [],
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      }
+  const { data: settleRow, error: fetchErr } = await sb
+    .from('grocery_settlements')
+    .select('*')
+    .eq('owner_id', actor.ownerId)
+    .eq('month_key', input.monthKey)
+    .maybeSingle();
+  throwIfError(fetchErr, 'settlement payment fetch');
 
-      // Note: Receiving grocery settlement NEVER creates personal income or alters Direct Funds
-      tx.set(doc(db, 'account_movements', movId), {
-        ownerId: actor.ownerId,
-        accountId: input.accountId,
-        movementType: 'grocery_settlement_received',
-        direction: 'credit',
-        amountPaisa: input.amountPaisa,
-        balanceAfterPaisa: newBal,
-        referenceModule: 'grocery_settlements',
-        referenceId: settlementId,
-        occurredAt: input.paidAt,
-        description: `সোহাগ ভাই বাজার নিষ্পত্তি (${input.monthKey})`,
-        viewerEmails: [],
-        createdAt: serverTimestamp(),
-      });
+  if (settleRow) {
+    const s = mapGrocerySettlementRow(settleRow);
+    const totalGrocery = Math.max(s.totalGroceryPaisa, input.totalGroceryPaisaForMonth);
+    const prevUnpaid = input.previousUnpaidPaisa ?? s.previousUnpaidPaisa;
+    const newPaid = s.paidPaisa + input.amountPaisa;
+    const remaining = Math.max(0, totalGrocery + prevUnpaid - newPaid);
+    const status = remaining === 0 ? 'PAID' : newPaid > 0 ? 'PARTIALLY_PAID' : 'UNPAID';
 
-      tx.set(
-        doc(db, 'audit_logs', auditId),
-        buildAuditDoc(
-          actor,
-          'GROCERY_PAYMENT',
-          'grocery',
-          settlementId,
-          `বাজার বিল পরিশোধ প্রাপ্তি (${input.monthKey})`
-        )
-      );
+    const { error: updErr } = await sb
+      .from('grocery_settlements')
+      .update({
+        total_grocery_paisa: totalGrocery,
+        previous_unpaid_paisa: prevUnpaid,
+        paid_paisa: newPaid,
+        remaining_due_paisa: remaining,
+        status,
+        payments: [...s.payments, paymentEntry],
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', s.id);
+    throwIfError(updErr, 'settlement payment update');
+  } else {
+    const prevUnpaid = input.previousUnpaidPaisa ?? 0;
+    const remaining = Math.max(0, input.totalGroceryPaisaForMonth + prevUnpaid - input.amountPaisa);
+    const status = remaining === 0 ? 'PAID' : 'PARTIALLY_PAID';
+    const { error: insErr } = await sb.from('grocery_settlements').insert({
+      id: settlementId,
+      owner_id: actor.ownerId,
+      month_key: input.monthKey,
+      total_grocery_paisa: input.totalGroceryPaisaForMonth,
+      previous_unpaid_paisa: prevUnpaid,
+      paid_paisa: input.amountPaisa,
+      remaining_due_paisa: remaining,
+      status,
+      payments: [paymentEntry],
     });
-    return settlementId;
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `grocery_settlements/${settlementId}`);
+    throwIfError(insErr, 'settlement payment insert');
   }
+
+  await writeAuditLog(
+    actor,
+    'GROCERY_PAYMENT',
+    'grocery',
+    settlementId,
+    `বাজার বিল পরিশোধ প্রাপ্তি (${input.monthKey})`
+  );
+  emitLedgerChanged();
+  return settlementId;
 }
 
 // ---------- SOHAG BHAI DIRECT FUNDS & SURPLUS RECOGNITION (REQ A) ----------
@@ -1240,62 +1403,40 @@ export async function createDirectFund(
   }
 ): Promise<string> {
   if (input.amountReceivedPaisa <= 0) throw new Error('প্রাপ্ত অর্থ শূন্যের বেশি হতে হবে।');
+  const sb = requireSupabase();
   const fundId = generateId('df');
-  const movId = generateId('mov');
-  const auditId = generateId('aud');
 
-  try {
-    await runTransaction(db, async (tx) => {
-      const accRef = doc(db, 'accounts', input.receivingAccountId);
-      const accSnap = await tx.get(accRef);
-      if (!accSnap.exists()) throw new Error('গ্রহণকারী অ্যাকাউন্ট পাওয়া যায়নি।');
-      const acc = accSnap.data() as FinancialAccount;
-      const newBal = acc.currentBalancePaisa + input.amountReceivedPaisa;
-      tx.update(accRef, { currentBalancePaisa: newBal, updatedAt: serverTimestamp() });
+  const { error } = await sb.from('direct_funds').insert({
+    id: fundId,
+    owner_id: actor.ownerId,
+    category: input.category,
+    purpose: input.purpose.trim(),
+    amount_received_paisa: input.amountReceivedPaisa,
+    amount_spent_paisa: 0,
+    refunds_paisa: 0,
+    remaining_paisa: input.amountReceivedPaisa,
+    retained_surplus_paisa: 0,
+    receiving_account_id: input.receivingAccountId,
+    received_at: input.receivedAt,
+    status: 'ACTIVE',
+    expenses: [],
+  });
+  throwIfError(error, 'createDirectFund');
 
-      tx.set(doc(db, 'direct_funds', fundId), {
-        ownerId: actor.ownerId,
-        category: input.category,
-        purpose: input.purpose.trim(),
-        amountReceivedPaisa: input.amountReceivedPaisa,
-        amountSpentPaisa: 0,
-        refundsPaisa: 0,
-        remainingPaisa: input.amountReceivedPaisa,
-        retainedSurplusPaisa: 0,
-        receivingAccountId: input.receivingAccountId,
-        receivedAt: input.receivedAt,
-        status: 'ACTIVE',
-        expenses: [],
-        viewerEmails: [],
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
+  await applyAccountDelta({
+    ownerId: actor.ownerId,
+    accountId: input.receivingAccountId,
+    deltaPaisa: input.amountReceivedPaisa,
+    movementType: 'direct_fund_receipt',
+    referenceModule: 'direct_funds',
+    referenceId: fundId,
+    occurredAt: input.receivedAt,
+    description: `ডিরেক্ট ফান্ড প্রাপ্তি: ${input.purpose}`,
+  });
 
-      // Receiving a Direct Fund is NOT Personal Income!
-      tx.set(doc(db, 'account_movements', movId), {
-        ownerId: actor.ownerId,
-        accountId: input.receivingAccountId,
-        movementType: 'direct_fund_receipt',
-        direction: 'credit',
-        amountPaisa: input.amountReceivedPaisa,
-        balanceAfterPaisa: newBal,
-        referenceModule: 'direct_funds',
-        referenceId: fundId,
-        occurredAt: input.receivedAt,
-        description: `ডিরেক্ট ফান্ড প্রাপ্তি: ${input.purpose}`,
-        viewerEmails: [],
-        createdAt: serverTimestamp(),
-      });
-
-      tx.set(
-        doc(db, 'audit_logs', auditId),
-        buildAuditDoc(actor, 'CREATE_DIRECT_FUND', 'direct_funds', fundId, `নতুন ডিরেক্ট ফান্ড: ${input.purpose}`)
-      );
-    });
-    return fundId;
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `direct_funds/${fundId}`);
-  }
+  await writeAuditLog(actor, 'CREATE_DIRECT_FUND', 'direct_funds', fundId, `নতুন ডিরেক্ট ফান্ড: ${input.purpose}`);
+  emitLedgerChanged();
+  return fundId;
 }
 
 export async function addDirectFundExpense(
@@ -1310,210 +1451,194 @@ export async function addDirectFundExpense(
   }
 ): Promise<void> {
   if (input.amountPaisa <= 0) throw new Error('খরচের পরিমাণ শূন্যের বেশি হতে হবে।');
+  const sb = requireSupabase();
   const expId = generateId('dfexp');
-  const movId = generateId('mov');
-  const auditId = generateId('aud');
 
-  try {
-    await runTransaction(db, async (tx) => {
-      const fundRef = doc(db, 'direct_funds', input.fundId);
-      const accRef = doc(db, 'accounts', input.accountId);
-      const [fundSnap, accSnap] = await Promise.all([tx.get(fundRef), tx.get(accRef)]);
-      if (!fundSnap.exists() || !accSnap.exists()) throw new Error('ফান্ড বা অ্যাকাউন্ট পাওয়া যায়নি।');
-      const fund = fundSnap.data() as DirectFund;
-      if (fund.status !== 'ACTIVE') throw new Error('এই ফান্ড ইতিমধ্যেই নিষ্পত্তি হয়েছে।');
-      if (input.amountPaisa > fund.remainingPaisa) {
-        throw new Error('অবশিষ্ট ফান্ডের চেয়ে বেশি খরচ রেকর্ড করা যাবে না।');
-      }
+  const { data: fundRow, error: fetchErr } = await sb
+    .from('direct_funds')
+    .select('*')
+    .eq('id', input.fundId)
+    .eq('owner_id', actor.ownerId)
+    .single();
+  throwIfError(fetchErr, 'direct_fund fetch');
+  if (!fundRow) throw new Error('ফান্ড পাওয়া যায়নি।');
 
-      const acc = accSnap.data() as FinancialAccount;
-      const newBal = acc.currentBalancePaisa - input.amountPaisa;
-      const newSpent = fund.amountSpentPaisa + input.amountPaisa;
-      const newRem = fund.amountReceivedPaisa - newSpent - fund.refundsPaisa;
-
-      const expEntry: DirectFundExpenseItem = stripUndefined({
-        id: expId,
-        amountPaisa: input.amountPaisa,
-        occurredAt: input.occurredAt,
-        accountId: input.accountId,
-        description: input.description.trim(),
-        beneficiary: input.beneficiary?.trim() || undefined,
-      });
-
-      tx.update(accRef, { currentBalancePaisa: newBal, updatedAt: serverTimestamp() });
-      tx.update(fundRef, {
-        amountSpentPaisa: newSpent,
-        remainingPaisa: newRem,
-        expenses: [...fund.expenses, expEntry],
-        updatedAt: serverTimestamp(),
-      });
-
-      tx.set(doc(db, 'account_movements', movId), {
-        ownerId: actor.ownerId,
-        accountId: input.accountId,
-        movementType: 'direct_fund_expense',
-        direction: 'debit',
-        amountPaisa: input.amountPaisa,
-        balanceAfterPaisa: newBal,
-        referenceModule: 'direct_funds',
-        referenceId: input.fundId,
-        occurredAt: input.occurredAt,
-        description: `ডিরেক্ট ফান্ড খরচ (${fund.purpose}): ${input.description}`,
-        viewerEmails: [],
-        createdAt: serverTimestamp(),
-      });
-
-      tx.set(
-        doc(db, 'audit_logs', auditId),
-        buildAuditDoc(actor, 'DIRECT_FUND_EXPENSE', 'direct_funds', input.fundId, `ডিরেক্ট ফান্ড খরচ: ${input.description}`)
-      );
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `direct_funds/${input.fundId}`);
+  const fund = mapDirectFundRow(fundRow);
+  if (fund.status !== 'ACTIVE') throw new Error('এই ফান্ড ইতিমধ্যেই নিষ্পত্তি হয়েছে।');
+  if (input.amountPaisa > fund.remainingPaisa) {
+    throw new Error('অবশিষ্ট ফান্ডের চেয়ে বেশি খরচ রেকর্ড করা যাবে না।');
   }
+
+  const newSpent = fund.amountSpentPaisa + input.amountPaisa;
+  const newRem = fund.amountReceivedPaisa - newSpent - fund.refundsPaisa;
+  const expEntry: DirectFundExpenseItem = {
+    id: expId,
+    amountPaisa: input.amountPaisa,
+    occurredAt: input.occurredAt,
+    accountId: input.accountId,
+    description: input.description.trim(),
+    ...(input.beneficiary?.trim() ? { beneficiary: input.beneficiary.trim() } : {}),
+  };
+
+  const { error: updErr } = await sb
+    .from('direct_funds')
+    .update({
+      amount_spent_paisa: newSpent,
+      remaining_paisa: newRem,
+      expenses: [...fund.expenses, expEntry],
+      updated_at: new Date().toISOString(),
+    })
+    .eq('id', input.fundId)
+    .eq('owner_id', actor.ownerId)
+    .eq('status', 'ACTIVE');
+  throwIfError(updErr, 'direct_fund expense update');
+
+  await applyAccountDelta({
+    ownerId: actor.ownerId,
+    accountId: input.accountId,
+    deltaPaisa: -input.amountPaisa,
+    movementType: 'direct_fund_expense',
+    referenceModule: 'direct_funds',
+    referenceId: input.fundId,
+    occurredAt: input.occurredAt,
+    description: `ডিরেক্ট ফান্ড খরচ (${fund.purpose}): ${input.description}`,
+  });
+
+  await writeAuditLog(
+    actor,
+    'DIRECT_FUND_EXPENSE',
+    'direct_funds',
+    input.fundId,
+    `ডিরেক্ট ফান্ড খরচ: ${input.description}`
+  );
+  emitLedgerChanged();
 }
 
-/**
- * Requirement A: Retain remaining Direct Fund surplus -> automatically creates ONE linked
- * Personal Income transaction ("Direct Fund Surplus"), preventing duplicates.
- */
 export async function settleDirectFundRetainSurplus(
   actor: ActorContext,
   fundId: string
 ): Promise<string> {
+  const sb = requireSupabase();
   const surplusTxId = `df_surplus_${fundId}`;
-  const auditId = generateId('aud');
   const settledAt = getDhakaNowIso();
 
-  try {
-    await runTransaction(db, async (tx) => {
-      const fundRef = doc(db, 'direct_funds', fundId);
-      const surplusTxRef = doc(db, 'personal_transactions', surplusTxId);
-      const [fundSnap, existingSurplusSnap] = await Promise.all([
-        tx.get(fundRef),
-        tx.get(surplusTxRef),
-      ]);
+  const { data: fundRow, error: fetchErr } = await sb
+    .from('direct_funds')
+    .select('*')
+    .eq('id', fundId)
+    .eq('owner_id', actor.ownerId)
+    .single();
+  throwIfError(fetchErr, 'direct_fund surplus fetch');
+  if (!fundRow) throw new Error('ডিরেক্ট ফান্ড পাওয়া যায়নি।');
+  const fund = mapDirectFundRow(fundRow);
 
-      if (!fundSnap.exists()) throw new Error('ডিরেক্ট ফান্ড পাওয়া যায়নি।');
-      const fund = fundSnap.data() as DirectFund;
-
-      if (fund.status !== 'ACTIVE') {
-        throw new Error('এই ফান্ড ইতিমধ্যেই নিষ্পত্তি হয়েছে।');
-      }
-      if (fund.surplusIncomeTxId || existingSurplusSnap.exists()) {
-        throw new Error('এই ফান্ডের উদ্বৃত্ত ইতিমধ্যেই ব্যক্তিগত আয়ে যোগ করা হয়েছে।');
-      }
-      if (fund.remainingPaisa <= 0) {
-        throw new Error('কোনো অবশিষ্ট উদ্বৃত্ত অর্থ নেই।');
-      }
-
-      const surplusAmount = fund.remainingPaisa;
-
-      // Mark Direct Fund as SETTLED_RETAINED and link the surplus income transaction
-      tx.update(fundRef, {
-        status: 'SETTLED_RETAINED',
-        retainedSurplusPaisa: surplusAmount,
-        remainingPaisa: 0,
-        settledAt,
-        surplusIncomeTxId: surplusTxId,
-        updatedAt: serverTimestamp(),
-      });
-
-      // Create linked Personal Income record (cash is already inside receivingAccountId from initial fund receipt)
-      tx.set(surplusTxRef, {
-        ownerId: actor.ownerId,
-        type: 'income',
-        amountPaisa: surplusAmount,
-        occurredAt: settledAt,
-        monthKey: getDhakaMonthKey(settledAt),
-        categoryId: `${actor.ownerId.slice(0, 8)}_cat_inc_direct_surplus`,
-        categoryName: 'Direct Fund Surplus',
-        accountId: fund.receivingAccountId,
-        description: `ডিরেক্ট ফান্ড উদ্বৃত্ত — ${fund.purpose} (${fund.category})`,
-        sourceOrPayer: 'Sohag Bhai (Direct Fund Surplus)',
-        linkedDirectFundId: fundId,
-        isReversal: false,
-        idempotencyKey: `surplus_${fundId}`,
-        viewerEmails: [],
-        editorEmails: [],
-        createdAt: serverTimestamp(),
-      });
-
-      tx.set(
-        doc(db, 'audit_logs', auditId),
-        buildAuditDoc(
-          actor,
-          'RETAIN_DIRECT_FUND_SURPLUS',
-          'direct_funds',
-          fundId,
-          `ডিরেক্ট ফান্ড উদ্বৃত্ত ব্যক্তিগত আয়ে রূপান্তর: ${fund.purpose}`
-        )
-      );
-    });
-    return surplusTxId;
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `direct_funds/${fundId}`);
+  if (fund.status !== 'ACTIVE') {
+    throw new Error('এই ফান্ড ইতিমধ্যেই নিষ্পত্তি হয়েছে।');
   }
+  if (fund.surplusIncomeTxId) {
+    throw new Error('এই ফান্ডের উদ্বৃত্ত ইতিমধ্যেই ব্যক্তিগত আয়ে যোগ করা হয়েছে।');
+  }
+  if (fund.remainingPaisa <= 0) {
+    throw new Error('কোনো অবশিষ্ট উদ্বৃত্ত অর্থ নেই।');
+  }
+
+  const surplusAmount = fund.remainingPaisa;
+
+  const { error: txErr } = await sb.from('personal_transactions').insert({
+    id: surplusTxId,
+    owner_id: actor.ownerId,
+    type: 'income',
+    amount_paisa: surplusAmount,
+    occurred_at: settledAt,
+    month_key: getDhakaMonthKey(settledAt),
+    category_id: `${actor.ownerId.slice(0, 8)}_cat_inc_direct_surplus`,
+    category_name: 'Direct Fund Surplus',
+    account_id: fund.receivingAccountId,
+    description: `ডিরেক্ট ফান্ড উদ্বৃত্ত — ${fund.purpose} (${fund.category})`,
+    source_or_payer: 'Sohag Bhai (Direct Fund Surplus)',
+    linked_direct_fund_id: fundId,
+    is_reversal: false,
+    idempotency_key: `surplus_${fundId}`,
+  });
+  throwIfError(txErr, 'direct fund surplus income insert');
+
+  const { error: updErr } = await sb
+    .from('direct_funds')
+    .update({
+      status: 'SETTLED_RETAINED',
+      retained_surplus_paisa: surplusAmount,
+      remaining_paisa: 0,
+      settled_at: settledAt,
+      surplus_income_tx_id: surplusTxId,
+      updated_at: new Date().toISOString(),
+    })
+    .eq('id', fundId)
+    .eq('owner_id', actor.ownerId)
+    .eq('status', 'ACTIVE');
+  throwIfError(updErr, 'direct fund surplus settle update');
+
+  await writeAuditLog(
+    actor,
+    'RETAIN_DIRECT_FUND_SURPLUS',
+    'direct_funds',
+    fundId,
+    `ডিরেক্ট ফান্ড উদ্বৃত্ত ব্যক্তিগত আয়ে রূপান্তর: ${fund.purpose}`
+  );
+  emitLedgerChanged();
+  return surplusTxId;
 }
 
-/**
- * Requirement A Rule 6: Return remaining balance to Sohag Bhai -> NOT classified as personal income.
- */
 export async function settleDirectFundReturnToSohag(
   actor: ActorContext,
   input: { fundId: string; refundAccountId: string }
 ): Promise<void> {
-  const movId = generateId('mov');
-  const auditId = generateId('aud');
+  const sb = requireSupabase();
   const settledAt = getDhakaNowIso();
 
-  try {
-    await runTransaction(db, async (tx) => {
-      const fundRef = doc(db, 'direct_funds', input.fundId);
-      const accRef = doc(db, 'accounts', input.refundAccountId);
-      const [fundSnap, accSnap] = await Promise.all([tx.get(fundRef), tx.get(accRef)]);
-      if (!fundSnap.exists() || !accSnap.exists()) throw new Error('ফান্ড বা অ্যাকাউন্ট পাওয়া যায়নি।');
-      const fund = fundSnap.data() as DirectFund;
-      if (fund.status !== 'ACTIVE') throw new Error('এই ফান্ড ইতিমধ্যেই নিষ্পত্তি হয়েছে।');
+  const { data: fundRow, error: fetchErr } = await sb
+    .from('direct_funds')
+    .select('*')
+    .eq('id', input.fundId)
+    .eq('owner_id', actor.ownerId)
+    .single();
+  throwIfError(fetchErr, 'direct_fund return fetch');
+  if (!fundRow) throw new Error('ডিরেক্ট ফান্ড পাওয়া যায়নি।');
+  const fund = mapDirectFundRow(fundRow);
 
-      const refundAmount = fund.remainingPaisa;
-      const acc = accSnap.data() as FinancialAccount;
-      const newBal = acc.currentBalancePaisa - refundAmount;
-
-      if (refundAmount > 0) {
-        tx.update(accRef, { currentBalancePaisa: newBal, updatedAt: serverTimestamp() });
-        tx.set(doc(db, 'account_movements', movId), {
-          ownerId: actor.ownerId,
-          accountId: input.refundAccountId,
-          movementType: 'direct_fund_refund',
-          direction: 'debit',
-          amountPaisa: refundAmount,
-          balanceAfterPaisa: newBal,
-          referenceModule: 'direct_funds',
-          referenceId: input.fundId,
-          occurredAt: settledAt,
-          description: `সোহাগ ভাইকে ফান্ড ফেরত: ${fund.purpose}`,
-          viewerEmails: [],
-          createdAt: serverTimestamp(),
-        });
-      }
-
-      tx.update(fundRef, {
-        status: 'SETTLED_RETURNED',
-        refundsPaisa: fund.refundsPaisa + refundAmount,
-        remainingPaisa: 0,
-        settledAt,
-        updatedAt: serverTimestamp(),
-      });
-
-      tx.set(
-        doc(db, 'audit_logs', auditId),
-        buildAuditDoc(actor, 'RETURN_DIRECT_FUND', 'direct_funds', input.fundId, `ফান্ড ফেরত: ${fund.purpose}`)
-      );
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `direct_funds/${input.fundId}`);
+  if (fund.status !== 'ACTIVE') {
+    throw new Error('এই ফান্ড ইতিমধ্যেই নিষ্পত্তি হয়েছে।');
   }
+
+  const refundAmount = fund.remainingPaisa;
+  if (refundAmount > 0) {
+    await applyAccountDelta({
+      ownerId: actor.ownerId,
+      accountId: input.refundAccountId,
+      deltaPaisa: -refundAmount,
+      movementType: 'direct_fund_refund',
+      referenceModule: 'direct_funds',
+      referenceId: input.fundId,
+      occurredAt: settledAt,
+      description: `সোহাগ ভাইকে ফান্ড ফেরত: ${fund.purpose}`,
+    });
+  }
+
+  const { error: updErr } = await sb
+    .from('direct_funds')
+    .update({
+      status: 'SETTLED_RETURNED',
+      refunds_paisa: fund.refundsPaisa + refundAmount,
+      remaining_paisa: 0,
+      settled_at: settledAt,
+      updated_at: new Date().toISOString(),
+    })
+    .eq('id', input.fundId)
+    .eq('owner_id', actor.ownerId)
+    .eq('status', 'ACTIVE');
+  throwIfError(updErr, 'direct_fund return update');
+
+  await writeAuditLog(actor, 'RETURN_DIRECT_FUND', 'direct_funds', input.fundId, `ফান্ড ফেরত: ${fund.purpose}`);
+  emitLedgerChanged();
 }
 
 // ---------- SOHAG BHAI CUSTODIAL LEDGER (SECTION 8) ----------
@@ -1532,67 +1657,39 @@ export async function recordCustodialEntry(
   }
 ): Promise<string> {
   if (input.amountPaisa <= 0) throw new Error('পরিমাণ শূন্যের বেশি হতে হবে।');
+  const sb = requireSupabase();
   const entryId = generateId('cust');
-  const movId = generateId('mov');
-  const auditId = generateId('aud');
+  const isCredit = input.entryType === 'opening' || input.entryType === 'deposit';
 
-  try {
-    await runTransaction(db, async (tx) => {
-      const accRef = doc(db, 'accounts', input.accountId);
-      const accSnap = await tx.get(accRef);
-      if (!accSnap.exists()) throw new Error('ব্যাংক/অ্যাকাউন্ট পাওয়া যায়নি।');
-      const acc = accSnap.data() as FinancialAccount;
+  const { error } = await sb.from('custodial_ledger').insert({
+    id: entryId,
+    owner_id: actor.ownerId,
+    entry_type: input.entryType,
+    amount_paisa: input.amountPaisa,
+    account_id: input.accountId,
+    recipient: input.recipient?.trim() || null,
+    payment_method: input.paymentMethod?.trim() || null,
+    reference: input.reference?.trim() || null,
+    occurred_at: input.occurredAt,
+    notes: input.notes?.trim() || null,
+    idempotency_key: generateIdempotencyKey('cust'),
+  });
+  throwIfError(error, 'recordCustodialEntry');
 
-      const isCredit = input.entryType === 'opening' || input.entryType === 'deposit';
-      const newBal = isCredit
-        ? acc.currentBalancePaisa + input.amountPaisa
-        : acc.currentBalancePaisa - input.amountPaisa;
+  await applyAccountDelta({
+    ownerId: actor.ownerId,
+    accountId: input.accountId,
+    deltaPaisa: isCredit ? input.amountPaisa : -input.amountPaisa,
+    movementType: `custodial_${input.entryType}`,
+    referenceModule: 'custodial_ledger',
+    referenceId: entryId,
+    occurredAt: input.occurredAt,
+    description: `সোহাগ ভাই কাস্টোডিয়াল (${input.entryType})${input.recipient ? ` — ${input.recipient}` : ''}`,
+  });
 
-      // Note: For 'opening' custodial balance, if bank account already includes it, user can adjust or deposit
-      tx.update(accRef, { currentBalancePaisa: newBal, updatedAt: serverTimestamp() });
-
-      tx.set(
-        doc(db, 'custodial_ledger', entryId),
-        stripUndefined({
-          ownerId: actor.ownerId,
-          entryType: input.entryType,
-          amountPaisa: input.amountPaisa,
-          accountId: input.accountId,
-          recipient: input.recipient?.trim() || undefined,
-          paymentMethod: input.paymentMethod?.trim() || undefined,
-          reference: input.reference?.trim() || undefined,
-          occurredAt: input.occurredAt,
-          notes: input.notes?.trim() || undefined,
-          idempotencyKey: generateIdempotencyKey('cust'),
-          viewerEmails: [],
-          createdAt: serverTimestamp(),
-        })
-      );
-
-      tx.set(doc(db, 'account_movements', movId), {
-        ownerId: actor.ownerId,
-        accountId: input.accountId,
-        movementType: `custodial_${input.entryType}`,
-        direction: isCredit ? 'credit' : 'debit',
-        amountPaisa: input.amountPaisa,
-        balanceAfterPaisa: newBal,
-        referenceModule: 'custodial_ledger',
-        referenceId: entryId,
-        occurredAt: input.occurredAt,
-        description: `সোহাগ ভাই কাস্টোডিয়াল (${input.entryType})${input.recipient ? ` — ${input.recipient}` : ''}`,
-        viewerEmails: [],
-        createdAt: serverTimestamp(),
-      });
-
-      tx.set(
-        doc(db, 'audit_logs', auditId),
-        buildAuditDoc(actor, 'CUSTODIAL_ENTRY', 'custodial', entryId, `কাস্টোডিয়াল এন্ট্রি: ${input.entryType}`)
-      );
-    });
-    return entryId;
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `custodial_ledger/${entryId}`);
-  }
+  await writeAuditLog(actor, 'CUSTODIAL_ENTRY', 'custodial', entryId, `কাস্টোডিয়াল এন্ট্রি: ${input.entryType}`);
+  emitLedgerChanged();
+  return entryId;
 }
 
 // ---------- BHABHI & SAKINA CASH EXCHANGE (SECTION 9) ----------
@@ -1601,8 +1698,8 @@ export async function recordCashExchange(
   actor: ActorContext,
   input: {
     personName: string;
-    sourceAccountId: string; // e.g., bKash (where they sent money to me)
-    destinationAccountId: string; // e.g., Cash (what I gave them)
+    sourceAccountId: string;
+    destinationAccountId: string;
     settlementAccountId?: string;
     amountPaisa: number;
     occurredAt: string;
@@ -1615,85 +1712,51 @@ export async function recordCashExchange(
   if (input.sourceAccountId === input.destinationAccountId) {
     throw new Error('উৎস ও গন্তব্য অ্যাকাউন্ট ভিন্ন হতে হবে।');
   }
+  const sb = requireSupabase();
   const exId = generateId('cex');
-  const movInId = generateId('mov');
-  const movOutId = generateId('mov');
-  const auditId = generateId('aud');
 
-  try {
-    await runTransaction(db, async (tx) => {
-      const srcRef = doc(db, 'accounts', input.sourceAccountId);
-      const dstRef = doc(db, 'accounts', input.destinationAccountId);
-      const [srcSnap, dstSnap] = await Promise.all([tx.get(srcRef), tx.get(dstRef)]);
-      if (!srcSnap.exists() || !dstSnap.exists()) throw new Error('অ্যাকাউন্ট পাওয়া যায়নি।');
-      const srcAcc = srcSnap.data() as FinancialAccount;
-      const dstAcc = dstSnap.data() as FinancialAccount;
+  const { error } = await sb.from('cash_exchanges').insert({
+    id: exId,
+    owner_id: actor.ownerId,
+    person_name: input.personName.trim(),
+    source_account_id: input.sourceAccountId,
+    destination_account_id: input.destinationAccountId,
+    settlement_account_id: input.settlementAccountId || null,
+    amount_paisa: input.amountPaisa,
+    occurred_at: input.occurredAt,
+    status: input.status,
+    reference: input.reference?.trim() || null,
+    notes: input.notes?.trim() || null,
+    idempotency_key: generateIdempotencyKey('cex'),
+  });
+  throwIfError(error, 'recordCashExchange');
 
-      if (input.status === 'COMPLETED') {
-        const newSrcBal = srcAcc.currentBalancePaisa + input.amountPaisa;
-        const newDstBal = dstAcc.currentBalancePaisa - input.amountPaisa;
-        tx.update(srcRef, { currentBalancePaisa: newSrcBal, updatedAt: serverTimestamp() });
-        tx.update(dstRef, { currentBalancePaisa: newDstBal, updatedAt: serverTimestamp() });
-
-        tx.set(doc(db, 'account_movements', movInId), {
-          ownerId: actor.ownerId,
-          accountId: input.sourceAccountId,
-          movementType: 'cash_exchange_in',
-          direction: 'credit',
-          amountPaisa: input.amountPaisa,
-          balanceAfterPaisa: newSrcBal,
-          referenceModule: 'cash_exchanges',
-          referenceId: exId,
-          occurredAt: input.occurredAt,
-          description: `ক্যাশ এক্সচেঞ্জ (${input.personName}) +${srcAcc.name}`,
-          viewerEmails: [],
-          createdAt: serverTimestamp(),
-        });
-        tx.set(doc(db, 'account_movements', movOutId), {
-          ownerId: actor.ownerId,
-          accountId: input.destinationAccountId,
-          movementType: 'cash_exchange_out',
-          direction: 'debit',
-          amountPaisa: input.amountPaisa,
-          balanceAfterPaisa: newDstBal,
-          referenceModule: 'cash_exchanges',
-          referenceId: exId,
-          occurredAt: input.occurredAt,
-          description: `ক্যাশ এক্সচেঞ্জ (${input.personName}) -${dstAcc.name}`,
-          viewerEmails: [],
-          createdAt: serverTimestamp(),
-        });
-      }
-
-      tx.set(
-        doc(db, 'cash_exchanges', exId),
-        stripUndefined({
-          ownerId: actor.ownerId,
-          personName: input.personName.trim(),
-          sourceAccountId: input.sourceAccountId,
-          destinationAccountId: input.destinationAccountId,
-          settlementAccountId: input.settlementAccountId || undefined,
-          amountPaisa: input.amountPaisa,
-          occurredAt: input.occurredAt,
-          status: input.status,
-          reference: input.reference?.trim() || undefined,
-          notes: input.notes?.trim() || undefined,
-          idempotencyKey: generateIdempotencyKey('cex'),
-          viewerEmails: [],
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        })
-      );
-
-      tx.set(
-        doc(db, 'audit_logs', auditId),
-        buildAuditDoc(actor, 'CASH_EXCHANGE', 'cash_exchange', exId, `ক্যাশ এক্সচেঞ্জ (${input.personName})`)
-      );
+  if (input.status === 'COMPLETED') {
+    await applyAccountDelta({
+      ownerId: actor.ownerId,
+      accountId: input.sourceAccountId,
+      deltaPaisa: input.amountPaisa,
+      movementType: 'cash_exchange_in',
+      referenceModule: 'cash_exchanges',
+      referenceId: exId,
+      occurredAt: input.occurredAt,
+      description: `ক্যাশ এক্সচেঞ্জ (${input.personName}) +উৎস`,
     });
-    return exId;
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `cash_exchanges/${exId}`);
+    await applyAccountDelta({
+      ownerId: actor.ownerId,
+      accountId: input.destinationAccountId,
+      deltaPaisa: -input.amountPaisa,
+      movementType: 'cash_exchange_out',
+      referenceModule: 'cash_exchanges',
+      referenceId: exId,
+      occurredAt: input.occurredAt,
+      description: `ক্যাশ এক্সচেঞ্জ (${input.personName}) -গন্তব্য`,
+    });
   }
+
+  await writeAuditLog(actor, 'CASH_EXCHANGE', 'cash_exchange', exId, `ক্যাশ এক্সচেঞ্জ (${input.personName})`);
+  emitLedgerChanged();
+  return exId;
 }
 
 export async function completePendingCashExchange(
@@ -1701,72 +1764,46 @@ export async function completePendingCashExchange(
   exchange: CashExchange
 ): Promise<void> {
   if (exchange.status === 'COMPLETED') return;
-  const movInId = generateId('mov');
-  const movOutId = generateId('mov');
-  const auditId = generateId('aud');
+  const sb = requireSupabase();
   const nowIso = getDhakaNowIso();
 
-  try {
-    await runTransaction(db, async (tx) => {
-      const exRef = doc(db, 'cash_exchanges', exchange.id);
-      const srcRef = doc(db, 'accounts', exchange.sourceAccountId);
-      const dstRef = doc(db, 'accounts', exchange.destinationAccountId);
-      const [exSnap, srcSnap, dstSnap] = await Promise.all([
-        tx.get(exRef),
-        tx.get(srcRef),
-        tx.get(dstRef),
-      ]);
-      if (!exSnap.exists() || !srcSnap.exists() || !dstSnap.exists()) {
-        throw new Error('এক্সচেঞ্জ বা অ্যাকাউন্ট পাওয়া যায়নি।');
-      }
-      const exData = exSnap.data() as CashExchange;
-      if (exData.status === 'COMPLETED') return;
+  const { error } = await sb
+    .from('cash_exchanges')
+    .update({ status: 'COMPLETED', updated_at: new Date().toISOString() })
+    .eq('id', exchange.id)
+    .eq('owner_id', actor.ownerId)
+    .eq('status', 'PENDING');
+  throwIfError(error, 'completePendingCashExchange');
 
-      const srcAcc = srcSnap.data() as FinancialAccount;
-      const dstAcc = dstSnap.data() as FinancialAccount;
-      const newSrcBal = srcAcc.currentBalancePaisa + exData.amountPaisa;
-      const newDstBal = dstAcc.currentBalancePaisa - exData.amountPaisa;
+  await applyAccountDelta({
+    ownerId: actor.ownerId,
+    accountId: exchange.sourceAccountId,
+    deltaPaisa: exchange.amountPaisa,
+    movementType: 'cash_exchange_in',
+    referenceModule: 'cash_exchanges',
+    referenceId: exchange.id,
+    occurredAt: nowIso,
+    description: `ক্যাশ এক্সচেঞ্জ সম্পন্ন (${exchange.personName})`,
+  });
+  await applyAccountDelta({
+    ownerId: actor.ownerId,
+    accountId: exchange.destinationAccountId,
+    deltaPaisa: -exchange.amountPaisa,
+    movementType: 'cash_exchange_out',
+    referenceModule: 'cash_exchanges',
+    referenceId: exchange.id,
+    occurredAt: nowIso,
+    description: `ক্যাশ এক্সচেঞ্জ সম্পন্ন (${exchange.personName})`,
+  });
 
-      tx.update(srcRef, { currentBalancePaisa: newSrcBal, updatedAt: serverTimestamp() });
-      tx.update(dstRef, { currentBalancePaisa: newDstBal, updatedAt: serverTimestamp() });
-      tx.update(exRef, { status: 'COMPLETED', updatedAt: serverTimestamp() });
-
-      tx.set(doc(db, 'account_movements', movInId), {
-        ownerId: actor.ownerId,
-        accountId: exchange.sourceAccountId,
-        movementType: 'cash_exchange_in',
-        direction: 'credit',
-        amountPaisa: exData.amountPaisa,
-        balanceAfterPaisa: newSrcBal,
-        referenceModule: 'cash_exchanges',
-        referenceId: exchange.id,
-        occurredAt: nowIso,
-        description: `ক্যাশ এক্সচেঞ্জ সম্পন্ন (${exData.personName})`,
-        viewerEmails: [],
-        createdAt: serverTimestamp(),
-      });
-      tx.set(doc(db, 'account_movements', movOutId), {
-        ownerId: actor.ownerId,
-        accountId: exchange.destinationAccountId,
-        movementType: 'cash_exchange_out',
-        direction: 'debit',
-        amountPaisa: exData.amountPaisa,
-        balanceAfterPaisa: newDstBal,
-        referenceModule: 'cash_exchanges',
-        referenceId: exchange.id,
-        occurredAt: nowIso,
-        description: `ক্যাশ এক্সচেঞ্জ সম্পন্ন (${exData.personName})`,
-        viewerEmails: [],
-        createdAt: serverTimestamp(),
-      });
-      tx.set(
-        doc(db, 'audit_logs', auditId),
-        buildAuditDoc(actor, 'COMPLETE_CASH_EXCHANGE', 'cash_exchange', exchange.id, `ক্যাশ এক্সচেঞ্জ সম্পন্ন: ${exData.personName}`)
-      );
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `cash_exchanges/${exchange.id}`);
-  }
+  await writeAuditLog(
+    actor,
+    'COMPLETE_CASH_EXCHANGE',
+    'cash_exchange',
+    exchange.id,
+    `ক্যাশ এক্সচেঞ্জ সম্পন্ন: ${exchange.personName}`
+  );
+  emitLedgerChanged();
 }
 
 // ---------- RECEIVABLES, PAYABLES & LOANS (SECTION 11) ----------
@@ -1785,69 +1822,50 @@ export async function createContactLedger(
   }
 ): Promise<string> {
   if (input.principalPaisa <= 0) throw new Error('মূল অর্থ শূন্যের বেশি হতে হবে।');
+  const sb = requireSupabase();
   const ledgerId = generateId('cl');
-  const movId = generateId('mov');
-  const auditId = generateId('aud');
 
-  try {
-    await runTransaction(db, async (tx) => {
-      if (input.affectAccountBalance && input.accountId) {
-        const accRef = doc(db, 'accounts', input.accountId);
-        const accSnap = await tx.get(accRef);
-        if (!accSnap.exists()) throw new Error('অ্যাকাউন্ট পাওয়া যায়নি।');
-        const acc = accSnap.data() as FinancialAccount;
-        const isCredit = input.ledgerType === 'payable' || input.ledgerType === 'loan_taken';
-        const newBal = isCredit
-          ? acc.currentBalancePaisa + input.principalPaisa
-          : acc.currentBalancePaisa - input.principalPaisa;
-        tx.update(accRef, { currentBalancePaisa: newBal, updatedAt: serverTimestamp() });
-        tx.set(doc(db, 'account_movements', movId), {
-          ownerId: actor.ownerId,
-          accountId: input.accountId,
-          movementType: `contact_${input.ledgerType}`,
-          direction: isCredit ? 'credit' : 'debit',
-          amountPaisa: input.principalPaisa,
-          balanceAfterPaisa: newBal,
-          referenceModule: 'contacts_ledger',
-          referenceId: ledgerId,
-          occurredAt: input.startDate,
-          description: `${input.personName} (${input.ledgerType})`,
-          viewerEmails: [],
-          createdAt: serverTimestamp(),
-        });
-      }
+  const { error } = await sb.from('contacts_ledger').insert({
+    id: ledgerId,
+    owner_id: actor.ownerId,
+    ledger_type: input.ledgerType,
+    person_name: input.personName.trim(),
+    principal_paisa: input.principalPaisa,
+    additional_borrowed_paisa: 0,
+    interest_paisa: 0,
+    paid_paisa: 0,
+    remaining_paisa: input.principalPaisa,
+    start_date: input.startDate,
+    due_date: input.dueDate || null,
+    account_id: input.accountId || null,
+    notes: input.notes?.trim() || null,
+    entries: [],
+  });
+  throwIfError(error, 'createContactLedger');
 
-      tx.set(
-        doc(db, 'contacts_ledger', ledgerId),
-        stripUndefined({
-          ownerId: actor.ownerId,
-          ledgerType: input.ledgerType,
-          personName: input.personName.trim(),
-          principalPaisa: input.principalPaisa,
-          additionalBorrowedPaisa: 0,
-          interestPaisa: 0,
-          paidPaisa: 0,
-          remainingPaisa: input.principalPaisa,
-          startDate: input.startDate,
-          dueDate: input.dueDate || undefined,
-          accountId: input.accountId || undefined,
-          notes: input.notes?.trim() || undefined,
-          entries: [],
-          viewerEmails: [],
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        })
-      );
-
-      tx.set(
-        doc(db, 'audit_logs', auditId),
-        buildAuditDoc(actor, 'CREATE_CONTACT_LEDGER', 'loans', ledgerId, `নতুন ${input.ledgerType}: ${input.personName}`)
-      );
+  if (input.affectAccountBalance && input.accountId) {
+    const isCredit = input.ledgerType === 'payable' || input.ledgerType === 'loan_taken';
+    await applyAccountDelta({
+      ownerId: actor.ownerId,
+      accountId: input.accountId,
+      deltaPaisa: isCredit ? input.principalPaisa : -input.principalPaisa,
+      movementType: `contact_${input.ledgerType}`,
+      referenceModule: 'contacts_ledger',
+      referenceId: ledgerId,
+      occurredAt: input.startDate,
+      description: `${input.personName} (${input.ledgerType})`,
     });
-    return ledgerId;
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `contacts_ledger/${ledgerId}`);
   }
+
+  await writeAuditLog(
+    actor,
+    'CREATE_CONTACT_LEDGER',
+    'loans',
+    ledgerId,
+    `নতুন ${input.ledgerType}: ${input.personName}`
+  );
+  emitLedgerChanged();
+  return ledgerId;
 }
 
 export async function addContactLedgerEntry(
@@ -1862,87 +1880,77 @@ export async function addContactLedgerEntry(
   }
 ): Promise<void> {
   if (input.amountPaisa <= 0) throw new Error('পরিমাণ শূন্যের বেশি হতে হবে।');
+  const sb = requireSupabase();
   const entryId = generateId('cle');
-  const movId = generateId('mov');
-  const auditId = generateId('aud');
 
-  try {
-    await runTransaction(db, async (tx) => {
-      const ref = doc(db, 'contacts_ledger', input.ledgerId);
-      const snap = await tx.get(ref);
-      if (!snap.exists()) throw new Error('খতিয়ান পাওয়া যায়নি।');
-      const ledger = snap.data() as ContactLedger;
+  const { data: row, error: fetchErr } = await sb
+    .from('contacts_ledger')
+    .select('*')
+    .eq('id', input.ledgerId)
+    .eq('owner_id', actor.ownerId)
+    .single();
+  throwIfError(fetchErr, 'contact ledger fetch');
+  if (!row) throw new Error('খতিয়ান পাওয়া যায়নি।');
+  const ledger = mapContactLedgerRow(row);
 
-      let additional = ledger.additionalBorrowedPaisa;
-      let interest = ledger.interestPaisa;
-      let paid = ledger.paidPaisa;
+  let additional = ledger.additionalBorrowedPaisa;
+  let interest = ledger.interestPaisa;
+  let paid = ledger.paidPaisa;
 
-      if (input.entryType === 'additional_borrowing') additional += input.amountPaisa;
-      else if (input.entryType === 'interest') interest += input.amountPaisa;
-      else paid += input.amountPaisa;
+  if (input.entryType === 'additional_borrowing') additional += input.amountPaisa;
+  else if (input.entryType === 'interest') interest += input.amountPaisa;
+  else paid += input.amountPaisa;
 
-      const remaining = Math.max(0, ledger.principalPaisa + additional + interest - paid);
+  const remaining = Math.max(0, ledger.principalPaisa + additional + interest - paid);
+  const newEntry: ContactLedgerEntry = {
+    id: entryId,
+    entryType: input.entryType,
+    amountPaisa: input.amountPaisa,
+    ...(input.accountId ? { accountId: input.accountId } : {}),
+    occurredAt: input.occurredAt,
+    ...(input.notes?.trim() ? { notes: input.notes.trim() } : {}),
+  };
 
-      if (input.entryType !== 'interest' && input.accountId) {
-        const accRef = doc(db, 'accounts', input.accountId);
-        const accSnap = await tx.get(accRef);
-        if (!accSnap.exists()) throw new Error('অ্যাকাউন্ট পাওয়া যায়নি।');
-        const acc = accSnap.data() as FinancialAccount;
+  const { error: updErr } = await sb
+    .from('contacts_ledger')
+    .update({
+      additional_borrowed_paisa: additional,
+      interest_paisa: interest,
+      paid_paisa: paid,
+      remaining_paisa: remaining,
+      entries: [...ledger.entries, newEntry],
+      updated_at: new Date().toISOString(),
+    })
+    .eq('id', input.ledgerId)
+    .eq('owner_id', actor.ownerId);
+  throwIfError(updErr, 'contact ledger update');
 
-        // For receivable / loan_given: repayment INCREASES my account; additional_borrowing DECREASES my account
-        // For payable / loan_taken: repayment DECREASES my account; additional_borrowing INCREASES my account
-        const isIncomingToMe =
-          (ledger.ledgerType === 'receivable' || ledger.ledgerType === 'loan_given')
-            ? input.entryType === 'repayment'
-            : input.entryType === 'additional_borrowing';
+  if (input.entryType !== 'interest' && input.accountId) {
+    const isIncomingToMe =
+      ledger.ledgerType === 'receivable' || ledger.ledgerType === 'loan_given'
+        ? input.entryType === 'repayment'
+        : input.entryType === 'additional_borrowing';
 
-        const newBal = isIncomingToMe
-          ? acc.currentBalancePaisa + input.amountPaisa
-          : acc.currentBalancePaisa - input.amountPaisa;
-
-        tx.update(accRef, { currentBalancePaisa: newBal, updatedAt: serverTimestamp() });
-        tx.set(doc(db, 'account_movements', movId), {
-          ownerId: actor.ownerId,
-          accountId: input.accountId,
-          movementType: `loan_${input.entryType}`,
-          direction: isIncomingToMe ? 'credit' : 'debit',
-          amountPaisa: input.amountPaisa,
-          balanceAfterPaisa: newBal,
-          referenceModule: 'contacts_ledger',
-          referenceId: input.ledgerId,
-          occurredAt: input.occurredAt,
-          description: `${ledger.personName} (${input.entryType})`,
-          viewerEmails: [],
-          createdAt: serverTimestamp(),
-        });
-      }
-
-      const newEntry: ContactLedgerEntry = stripUndefined({
-        id: entryId,
-        entryType: input.entryType,
-        amountPaisa: input.amountPaisa,
-        accountId: input.accountId || undefined,
-        occurredAt: input.occurredAt,
-        notes: input.notes?.trim() || undefined,
-      });
-
-      tx.update(ref, {
-        additionalBorrowedPaisa: additional,
-        interestPaisa: interest,
-        paidPaisa: paid,
-        remainingPaisa: remaining,
-        entries: [...ledger.entries, newEntry],
-        updatedAt: serverTimestamp(),
-      });
-
-      tx.set(
-        doc(db, 'audit_logs', auditId),
-        buildAuditDoc(actor, 'CONTACT_LEDGER_ENTRY', 'loans', input.ledgerId, `${ledger.personName}: ${input.entryType}`)
-      );
+    await applyAccountDelta({
+      ownerId: actor.ownerId,
+      accountId: input.accountId,
+      deltaPaisa: isIncomingToMe ? input.amountPaisa : -input.amountPaisa,
+      movementType: `loan_${input.entryType}`,
+      referenceModule: 'contacts_ledger',
+      referenceId: input.ledgerId,
+      occurredAt: input.occurredAt,
+      description: `${ledger.personName} (${input.entryType})`,
     });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `contacts_ledger/${input.ledgerId}`);
   }
+
+  await writeAuditLog(
+    actor,
+    'CONTACT_LEDGER_ENTRY',
+    'loans',
+    input.ledgerId,
+    `${ledger.personName}: ${input.entryType}`
+  );
+  emitLedgerChanged();
 }
 
 // ---------- SPECIAL EXPENSES (SECTION 12) ----------
@@ -1961,60 +1969,37 @@ export async function recordSpecialExpense(
   }
 ): Promise<string> {
   if (input.amountPaisa <= 0) throw new Error('পরিমাণ শূন্যের বেশি হতে হবে।');
+  const sb = requireSupabase();
   const expId = generateId('spex');
-  const movId = generateId('mov');
-  const auditId = generateId('aud');
 
-  try {
-    await runTransaction(db, async (tx) => {
-      const accRef = doc(db, 'accounts', input.accountId);
-      const accSnap = await tx.get(accRef);
-      if (!accSnap.exists()) throw new Error('অ্যাকাউন্ট পাওয়া যায়নি।');
-      const acc = accSnap.data() as FinancialAccount;
-      const newBal = acc.currentBalancePaisa - input.amountPaisa;
-      tx.update(accRef, { currentBalancePaisa: newBal, updatedAt: serverTimestamp() });
+  const { error } = await sb.from('special_expenses').insert({
+    id: expId,
+    owner_id: actor.ownerId,
+    year: input.year,
+    category: input.category,
+    title: input.title.trim(),
+    amount_paisa: input.amountPaisa,
+    account_id: input.accountId,
+    occurred_at: input.occurredAt,
+    is_recurring: input.isRecurring,
+    notes: input.notes?.trim() || null,
+  });
+  throwIfError(error, 'recordSpecialExpense');
 
-      tx.set(
-        doc(db, 'special_expenses', expId),
-        stripUndefined({
-          ownerId: actor.ownerId,
-          year: input.year,
-          category: input.category,
-          title: input.title.trim(),
-          amountPaisa: input.amountPaisa,
-          accountId: input.accountId,
-          occurredAt: input.occurredAt,
-          isRecurring: input.isRecurring,
-          notes: input.notes?.trim() || undefined,
-          viewerEmails: [],
-          createdAt: serverTimestamp(),
-        })
-      );
+  await applyAccountDelta({
+    ownerId: actor.ownerId,
+    accountId: input.accountId,
+    deltaPaisa: -input.amountPaisa,
+    movementType: 'special_expense',
+    referenceModule: 'special_expenses',
+    referenceId: expId,
+    occurredAt: input.occurredAt,
+    description: `বিশেষ খরচ (${input.category}): ${input.title}`,
+  });
 
-      tx.set(doc(db, 'account_movements', movId), {
-        ownerId: actor.ownerId,
-        accountId: input.accountId,
-        movementType: 'special_expense',
-        direction: 'debit',
-        amountPaisa: input.amountPaisa,
-        balanceAfterPaisa: newBal,
-        referenceModule: 'special_expenses',
-        referenceId: expId,
-        occurredAt: input.occurredAt,
-        description: `বিশেষ খরচ (${input.category}): ${input.title}`,
-        viewerEmails: [],
-        createdAt: serverTimestamp(),
-      });
-
-      tx.set(
-        doc(db, 'audit_logs', auditId),
-        buildAuditDoc(actor, 'SPECIAL_EXPENSE', 'special_expenses', expId, `বিশেষ খরচ: ${input.title}`)
-      );
-    });
-    return expId;
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `special_expenses/${expId}`);
-  }
+  await writeAuditLog(actor, 'SPECIAL_EXPENSE', 'special_expenses', expId, `বিশেষ খরচ: ${input.title}`);
+  emitLedgerChanged();
+  return expId;
 }
 
 // ---------- SUPER ADMIN USER & PERMISSION MANAGEMENT (SECTION 16) ----------
@@ -2029,103 +2014,64 @@ export async function saveWorkspaceMember(
     permissions: PermissionMatrix;
   }
 ): Promise<string> {
+  const sb = requireSupabase();
   const emailLower = input.email.trim().toLowerCase();
   const memberId = `${actor.ownerId}__${emailLower}`.replace(/[^a-zA-Z0-9_.\-@]/g, '_');
-  const auditId = generateId('aud');
 
-  try {
-    await setDoc(doc(db, 'workspace_members', memberId), {
-      ownerId: actor.ownerId,
+  const { error } = await sb.from('workspace_members').upsert(
+    {
+      id: memberId,
+      owner_id: actor.ownerId,
       username: input.username.trim(),
       email: emailLower,
       role: input.role,
-      isActive: input.isActive,
+      is_active: input.isActive,
       permissions: input.permissions,
-      viewerEmails: [emailLower],
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
+      updated_at: new Date().toISOString(),
+    },
+    { onConflict: 'id' }
+  );
+  throwIfError(error, 'saveWorkspaceMember');
 
-    // Propagate module-scoped viewerEmails & editorEmails to Firestore documents so RLS enforces isolation!
-    await syncWorkspaceSharingToCollections(actor.ownerId);
-
-    await setDoc(
-      doc(db, 'audit_logs', auditId),
-      buildAuditDoc(
-        actor,
-        'SAVE_USER_PERMISSION',
-        'admin',
-        memberId,
-        `ব্যবহারকারীর অনুমতি আপডেট: ${input.username} (${emailLower})`
-      )
-    );
-
-    return memberId;
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `workspace_members/${memberId}`);
-  }
+  await writeAuditLog(
+    actor,
+    'SAVE_USER_PERMISSION',
+    'admin',
+    memberId,
+    `ব্যবহারকারীর অনুমতি আপডেট: ${input.username} (${emailLower})`
+  );
+  emitLedgerChanged();
+  return memberId;
 }
 
-export async function syncWorkspaceSharingToCollections(ownerId: string): Promise<void> {
-  const memSnap = await getDocs(
-    query(collection(db, 'workspace_members'), where('ownerId', '==', ownerId))
-  );
-  const members = memSnap.docs
-    .map((d) => d.data() as WorkspaceMember)
-    .filter((m) => m.isActive);
-
-  const emailsFor = (mod: keyof PermissionMatrix, kind: 'view' | 'edit') =>
-    members
-      .filter((m) => (kind === 'view' ? m.permissions[mod]?.view : m.permissions[mod]?.add || m.permissions[mod]?.edit))
-      .map((m) => m.email)
-      .slice(0, 10);
-
-  const moduleCollections: { col: string; mod: keyof PermissionMatrix; hasEditor: boolean }[] = [
-    { col: 'grocery_products', mod: 'grocery', hasEditor: true },
-    { col: 'grocery_purchases', mod: 'grocery', hasEditor: true },
-    { col: 'grocery_settlements', mod: 'grocery', hasEditor: true },
-    { col: 'personal_transactions', mod: 'personal', hasEditor: true },
-    { col: 'categories', mod: 'personal', hasEditor: true },
-    { col: 'accounts', mod: 'accounts', hasEditor: true },
-  ];
-
-  const batch = writeBatch(db);
-  for (const cfg of moduleCollections) {
-    const snap = await getDocs(query(collection(db, cfg.col), where('ownerId', '==', ownerId)));
-    const viewers = emailsFor(cfg.mod, 'view');
-    const editors = emailsFor(cfg.mod, 'edit');
-    for (const d of snap.docs) {
-      batch.update(
-        d.ref,
-        cfg.hasEditor
-          ? { viewerEmails: viewers, editorEmails: editors }
-          : { viewerEmails: viewers }
-      );
-    }
-  }
-  await batch.commit();
+export async function syncWorkspaceSharingToCollections(_ownerId: string): Promise<void> {
+  // Supabase RLS reads directly from workspace_members dynamically; no document fan-out needed.
 }
 
 // ---------- REALISTIC TEST DATA SEEDER & BACKUP / RESTORE ----------
 
 export async function loadRealisticSampleData(actor: ActorContext): Promise<void> {
+  const sb = requireSupabase();
   const monthKey = getDhakaMonthKey();
   const today = getDhakaDateStr();
-  const accountsSnap = await getDocs(
-    query(collection(db, 'accounts'), where('ownerId', '==', actor.ownerId))
-  );
-  const accounts = accountsSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<FinancialAccount, 'id'>) }));
+
+  const { data: accRows, error: accErr } = await sb
+    .from('accounts')
+    .select('*')
+    .eq('owner_id', actor.ownerId);
+  throwIfError(accErr, 'sample data accounts');
+  const accounts = (accRows ?? []).map(mapAccountRow);
+
   const cashAcc = accounts.find((a) => a.accountType === 'cash') ?? accounts[0];
   const bkashAcc = accounts.find((a) => a.accountType === 'bkash') ?? accounts[0];
   const bankAcc = accounts.find((a) => a.accountType === 'bank') ?? accounts[0];
   if (!cashAcc || !bkashAcc || !bankAcc) throw new Error('অ্যাকাউন্ট পাওয়া যায়নি।');
 
-  // 1. Opening balances via adjustment if zero
   if (bankAcc.currentBalancePaisa === 0) {
     await adjustAccountBalance(actor, {
       accountId: bankAcc.id,
       direction: 'credit',
-      amountPaisa: 12000000, // ৳1,20,000
+      amountPaisa: 12000000,
       occurredAt: `${monthKey}-01T09:00:00+06:00`,
       notes: 'প্রারম্ভিক ব্যাংক ব্যালেন্স',
     });
@@ -2134,7 +2080,7 @@ export async function loadRealisticSampleData(actor: ActorContext): Promise<void
     await adjustAccountBalance(actor, {
       accountId: cashAcc.id,
       direction: 'credit',
-      amountPaisa: 2500000, // ৳25,000
+      amountPaisa: 2500000,
       occurredAt: `${monthKey}-01T09:05:00+06:00`,
       notes: 'প্রারম্ভিক হাতে নগদ',
     });
@@ -2143,18 +2089,19 @@ export async function loadRealisticSampleData(actor: ActorContext): Promise<void
     await adjustAccountBalance(actor, {
       accountId: bkashAcc.id,
       direction: 'credit',
-      amountPaisa: 1500000, // ৳15,000
+      amountPaisa: 1500000,
       occurredAt: `${monthKey}-01T09:10:00+06:00`,
       notes: 'প্রারম্ভিক বিকাশ ব্যালেন্স',
     });
   }
 
-  // 2. Personal Income & Expenses
+  const prefix = actor.ownerId.slice(0, 8);
+
   await createPersonalTransaction(actor, {
     type: 'income',
-    amountPaisa: 6500000, // ৳65,000
+    amountPaisa: 6500000,
     occurredAt: `${monthKey}-02T11:00:00+06:00`,
-    categoryId: `${actor.ownerId.slice(0, 8)}_cat_inc_freelancing`,
+    categoryId: `${prefix}_cat_inc_freelancing`,
     categoryName: 'Freelancing',
     accountId: bankAcc.id,
     sourceOrPayer: 'International Client',
@@ -2163,9 +2110,9 @@ export async function loadRealisticSampleData(actor: ActorContext): Promise<void
 
   await createPersonalTransaction(actor, {
     type: 'expense',
-    amountPaisa: 1850000, // ৳18,500
+    amountPaisa: 1850000,
     occurredAt: `${monthKey}-03T18:00:00+06:00`,
-    categoryId: `${actor.ownerId.slice(0, 8)}_cat_exp_house_rent`,
+    categoryId: `${prefix}_cat_exp_house_rent`,
     categoryName: 'House Rent and Service Charge',
     accountId: bankAcc.id,
     location: 'ঢাকা',
@@ -2174,9 +2121,9 @@ export async function loadRealisticSampleData(actor: ActorContext): Promise<void
 
   await createPersonalTransaction(actor, {
     type: 'expense',
-    amountPaisa: 125000, // ৳1,250
+    amountPaisa: 125000,
     occurredAt: `${monthKey}-05T17:30:00+06:00`,
-    categoryId: `${actor.ownerId.slice(0, 8)}_cat_exp_wlc`,
+    categoryId: `${prefix}_cat_exp_wlc`,
     categoryName: 'World Literature Centre',
     subcategoryName: 'WLC Tea & Snacks',
     accountId: cashAcc.id,
@@ -2184,8 +2131,6 @@ export async function loadRealisticSampleData(actor: ActorContext): Promise<void
     description: 'বিশ্বসাহিত্য কেন্দ্রে আড্ডা ও বই পড়া',
   });
 
-  // 3. Household Grocery Purchases (270 eggs + Soybean Oil + Cardamom + Potatoes -> unused Broccoli excluded!)
-  const prefix = actor.ownerId.slice(0, 8);
   await recordGroceryPurchase(actor, {
     purchasedAt: `${monthKey}-04T10:30:00+06:00`,
     vendorName: 'কারওয়ান বাজার পাইকারি',
@@ -2199,7 +2144,7 @@ export async function loadRealisticSampleData(actor: ActorContext): Promise<void
         category: 'Eggs',
         quantity: 150,
         unit: 'Piece',
-        unitPricePaisa: 1200, // ৳12/piece -> ৳1,800
+        unitPricePaisa: 1200,
       },
       {
         productId: `${prefix}_prod_soybean_oil`,
@@ -2208,7 +2153,7 @@ export async function loadRealisticSampleData(actor: ActorContext): Promise<void
         category: 'Oil and Spices',
         quantity: 5,
         unit: 'Liter',
-        unitPricePaisa: 17200, // ৳172/L -> ৳860
+        unitPricePaisa: 17200,
       },
       {
         productId: `${prefix}_prod_cardamom`,
@@ -2217,7 +2162,7 @@ export async function loadRealisticSampleData(actor: ActorContext): Promise<void
         category: 'Oil and Spices',
         quantity: 100,
         unit: 'Gram',
-        unitPricePaisa: 420, // ৳4.20/g -> ৳420
+        unitPricePaisa: 420,
       },
     ],
   });
@@ -2235,7 +2180,7 @@ export async function loadRealisticSampleData(actor: ActorContext): Promise<void
         category: 'Eggs',
         quantity: 120,
         unit: 'Piece',
-        unitPricePaisa: 1250, // Total Eggs = 270 pieces!
+        unitPricePaisa: 1250,
       },
       {
         productId: `${prefix}_prod_potato`,
@@ -2249,17 +2194,16 @@ export async function loadRealisticSampleData(actor: ActorContext): Promise<void
     ],
   });
 
-  // 4. Direct Fund (Faiyaz's fruit budget ৳1,000 -> ৳800 spent -> ৳200 retained as Direct Fund Surplus!)
   const fundId = await createDirectFund(actor, {
     category: 'ফাইয়াজ — ডায়াপার, ফল, ওষুধ ও ডাক্তার',
     purpose: 'ফাইয়াজের ফল বাজেট',
-    amountReceivedPaisa: 100000, // ৳1,000
+    amountReceivedPaisa: 100000,
     receivingAccountId: cashAcc.id,
     receivedAt: `${monthKey}-06T12:00:00+06:00`,
   });
   await addDirectFundExpense(actor, {
     fundId,
-    amountPaisa: 80000, // ৳800
+    amountPaisa: 80000,
     occurredAt: `${monthKey}-07T16:00:00+06:00`,
     accountId: cashAcc.id,
     description: 'মাল্টা, আপেল ও কলা ক্রয়',
@@ -2267,10 +2211,9 @@ export async function loadRealisticSampleData(actor: ActorContext): Promise<void
   });
   await settleDirectFundRetainSurplus(actor, fundId);
 
-  // 5. Sohag Bhai Custodial Balance
   await recordCustodialEntry(actor, {
     entryType: 'deposit',
-    amountPaisa: 5000000, // ৳50,000
+    amountPaisa: 5000000,
     accountId: bankAcc.id,
     paymentMethod: 'Bank Transfer',
     reference: 'SB-CUST-01',
@@ -2278,23 +2221,21 @@ export async function loadRealisticSampleData(actor: ActorContext): Promise<void
     notes: 'সোহাগ ভাইয়ের ব্যক্তিগত আমানত (আমার আয় নয়)',
   });
 
-  // 6. Bhabhi Cash Exchange (bKash +৳5,000 / Cash -৳5,000)
   await recordCashExchange(actor, {
     personName: 'ভাবি (Bhabhi)',
     sourceAccountId: bkashAcc.id,
     destinationAccountId: cashAcc.id,
-    amountPaisa: 500000, // ৳5,000
+    amountPaisa: 500000,
     occurredAt: `${monthKey}-10T15:20:00+06:00`,
     status: 'COMPLETED',
     reference: 'BK981244',
     notes: 'বিকাশে ৳৫,০০০ পাঠিয়ে নগদ নিয়েছেন',
   });
 
-  // 7. Receivable & Special Expense
   await createContactLedger(actor, {
     ledgerType: 'receivable',
     personName: 'রাশেদ করিম',
-    principalPaisa: 1000000, // ৳10,000
+    principalPaisa: 1000000,
     startDate: today,
     accountId: bkashAcc.id,
     notes: 'জরুরি ধার প্রদান',
@@ -2305,7 +2246,7 @@ export async function loadRealisticSampleData(actor: ActorContext): Promise<void
     year: Number(monthKey.slice(0, 4)),
     category: 'ঈদ খরচ (Eid)',
     title: 'পরিবারের সবার জন্য ঈদ উপহার',
-    amountPaisa: 750000, // ৳7,500
+    amountPaisa: 750000,
     accountId: bankAcc.id,
     occurredAt: `${monthKey}-12T19:00:00+06:00`,
     isRecurring: true,
@@ -2314,7 +2255,8 @@ export async function loadRealisticSampleData(actor: ActorContext): Promise<void
 }
 
 export async function buildWorkspaceBackupJson(ownerId: string): Promise<string> {
-  const collections = [
+  const sb = requireSupabase();
+  const tables = [
     'accounts',
     'account_movements',
     'account_transfers',
@@ -2334,10 +2276,12 @@ export async function buildWorkspaceBackupJson(ownerId: string): Promise<string>
   ];
 
   const payload: Record<string, unknown[]> = {};
-  for (const colName of collections) {
-    const snap = await getDocs(query(collection(db, colName), where('ownerId', '==', ownerId)));
-    payload[colName] = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+  for (const tbl of tables) {
+    const { data, error } = await sb.from(tbl).select('*').eq('owner_id', ownerId);
+    throwIfError(error, `backup ${tbl}`);
+    payload[tbl] = data ?? [];
   }
+
   return JSON.stringify(
     {
       app: 'HISABNAMA',
