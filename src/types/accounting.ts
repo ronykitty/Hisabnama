@@ -417,6 +417,21 @@ export interface MonthlyGroceryProductSummary {
   purchaseCount: number;
 }
 
+export interface MonthlyBillSubgroupSummary {
+  key: string;
+  labelBn: string;
+  totalSpentPaisa: number;
+  entryCount: number;
+}
+
+export interface MonthlyGroceryGroupedBreakdown {
+  kachaBazarTotalPaisa: number;
+  fruitsTotalPaisa: number;
+  medicalTotalPaisa: number;
+  monthlyBillsTotalPaisa: number;
+  monthlyBillGroups: MonthlyBillSubgroupSummary[];
+}
+
 export interface MonthlyGroceryReport {
   monthKey: string;
   totalSpentPaisa: number;
@@ -425,4 +440,13 @@ export interface MonthlyGroceryReport {
   categoryTotals: { category: string; totalSpentPaisa: number }[];
   mostFrequentProducts: MonthlyGroceryProductSummary[];
   mostExpensiveProducts: MonthlyGroceryProductSummary[];
+  groupedBreakdown: MonthlyGroceryGroupedBreakdown;
+}
+
+export interface DailyGroceryReport {
+  dateStr: string;
+  totalSpentPaisa: number;
+  purchaseCount: number;
+  purchases: GroceryPurchase[];
+  products: MonthlyGroceryProductSummary[];
 }

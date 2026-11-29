@@ -154,6 +154,18 @@ export const DEFAULT_EXPENSE_CATEGORIES: SeedCategoryDef[] = [
     nameBn: 'উচ্চশিক্ষা, আবেদন ও পরীক্ষা',
   },
   {
+    id: 'cat_exp_medical',
+    kind: 'expense',
+    name: 'Medical and Healthcare',
+    nameBn: 'মেডিক্যাল সংক্রান্ত খরচ',
+    subcategories: [
+      { id: 'sub_med_doctor', name: 'Doctor Visit & Consultation', nameBn: 'ডাক্তার ভিজিট ও পরামর্শ' },
+      { id: 'sub_med_medicine', name: 'Medicine & Pharmacy', nameBn: 'ওষুধ ও ফার্মেসি' },
+      { id: 'sub_med_test', name: 'Diagnostics & Lab Tests', nameBn: 'প্যাথলজি ও মেডিকেল টেস্ট' },
+      { id: 'sub_med_hospital', name: 'Hospital & Emergency Care', nameBn: 'হাসপাতাল ও জরুরি চিকিৎসা' },
+    ],
+  },
+  {
     id: 'cat_exp_online_misc',
     kind: 'expense',
     name: 'Online Purchases and Miscellaneous',
@@ -189,11 +201,13 @@ export const DEFAULT_ACCOUNTS: {
 export const GROCERY_CATEGORIES = [
   'Fish and Meat',
   'Eggs',
-  'Fruits',
   'Vegetables',
   'Rice and Grains',
   'Oil and Spices',
   'Dairy and Other Food',
+  'Fruits',
+  'Medical Expenses',
+  'Monthly Bills',
   'Cleaning Supplies',
   'Personal Care',
   'Snacks and Beverages',
@@ -203,16 +217,27 @@ export const GROCERY_CATEGORIES = [
 export const GROCERY_CATEGORY_BN: Record<string, string> = {
   'Fish and Meat': 'মাছ ও মাংস',
   Eggs: 'ডিম',
-  Fruits: 'ফলমূল',
   Vegetables: 'শাকসবজি',
   'Rice and Grains': 'চাল ও শস্য',
   'Oil and Spices': 'তেল ও মসলা',
   'Dairy and Other Food': 'দুগ্ধজাত ও অন্যান্য খাবার',
+  Fruits: 'ফল কেনার খরচ',
+  'Medical Expenses': 'মেডিক্যাল সংক্রান্ত খরচ',
+  'Monthly Bills': 'মাসিক বিলসমূহ',
   'Cleaning Supplies': 'পরিষ্কার-পরিচ্ছন্নতা সামগ্রী',
   'Personal Care': 'ব্যক্তিগত যত্ন',
   'Snacks and Beverages': 'নাশতা ও পানীয়',
   'Other Household Items': 'অন্যান্য গৃহস্থালি সামগ্রী',
 };
+
+export const MONTHLY_BILL_PRODUCT_IDS = [
+  'prod_bill_gas',
+  'prod_bill_electricity',
+  'prod_bill_internet',
+  'prod_bill_rahim',
+  'prod_bill_maid',
+  'prod_bill_milk',
+] as const;
 
 export const GROCERY_UNITS = [
   'Piece',
@@ -224,6 +249,7 @@ export const GROCERY_UNITS = [
   'Bottle',
   'Dozen',
   'Bag',
+  'Month',
 ];
 
 export const DIRECT_FUND_CATEGORIES = [
@@ -237,6 +263,7 @@ export const DIRECT_FUND_CATEGORIES = [
 ];
 
 export const SPECIAL_EXPENSE_CATEGORIES = [
+  'মেডিক্যাল ও চিকিৎসা সংক্রান্ত খরচ',
   'কুরবানি (Qurbani)',
   'বাবার বাংলাদেশ সফর',
   'ঈদ খরচ (Eid)',
@@ -312,4 +339,19 @@ export const DEFAULT_GROCERY_PRODUCTS: SeedGroceryProductDef[] = [
   { id: 'prod_toothpaste', name: 'Toothpaste', nameBn: 'টুথপেস্ট', parentCategory: 'Personal Care', defaultUnit: 'Piece', defaultUnitPricePaisa: 12000 },
   { id: 'prod_body_wash', name: 'Body Wash', nameBn: 'বডি ওয়াশ', parentCategory: 'Personal Care', defaultUnit: 'Bottle', defaultUnitPricePaisa: 32000 },
   { id: 'prod_laundry_soap', name: 'Laundry Soap', nameBn: 'কাপড় কাচার সাবান', parentCategory: 'Cleaning Supplies', defaultUnit: 'Piece', defaultUnitPricePaisa: 4000 },
+  // Fruits (ফল কেনার খরচ)
+  { id: 'prod_fruit_banana', name: 'Banana', nameBn: 'কলা', parentCategory: 'Fruits', defaultUnit: 'Dozen', defaultUnitPricePaisa: 14000 },
+  { id: 'prod_fruit_apple', name: 'Apple', nameBn: 'আপেল', parentCategory: 'Fruits', defaultUnit: 'KG', defaultUnitPricePaisa: 32000 },
+  { id: 'prod_fruit_orange', name: 'Malta / Orange', nameBn: 'মাল্টা / কমলা', parentCategory: 'Fruits', defaultUnit: 'KG', defaultUnitPricePaisa: 28000 },
+  { id: 'prod_fruit_seasonal', name: 'Seasonal Fruits', nameBn: 'মৌসুমি ফল / ফল কেনার খরচ', parentCategory: 'Fruits', defaultUnit: 'KG', defaultUnitPricePaisa: 0 },
+  // Medical Expenses (মেডিক্যাল সংক্রান্ত খরচ)
+  { id: 'prod_med_medicine', name: 'Medicine & Pharmacy', nameBn: 'ওষুধ ও ফার্মেসি', parentCategory: 'Medical Expenses', defaultUnit: 'Pack', defaultUnitPricePaisa: 0 },
+  { id: 'prod_med_supplies', name: 'Medical & First Aid Supplies', nameBn: 'মেডিক্যাল ও প্রাথমিক চিকিৎসা সামগ্রী', parentCategory: 'Medical Expenses', defaultUnit: 'Pack', defaultUnitPricePaisa: 0 },
+  // Monthly Bills (মাসিক বিলসমূহ — আলাদা গ্রুপ)
+  { id: 'prod_bill_gas', name: 'Gas Bill', nameBn: 'গ্যাস বিল', parentCategory: 'Monthly Bills', defaultUnit: 'Month', defaultUnitPricePaisa: 108000 },
+  { id: 'prod_bill_electricity', name: 'Electricity Bill', nameBn: 'বিদ্যুৎ বিল', parentCategory: 'Monthly Bills', defaultUnit: 'Month', defaultUnitPricePaisa: 0 },
+  { id: 'prod_bill_internet', name: 'Internet Bill', nameBn: 'ইন্টারনেট বিল', parentCategory: 'Monthly Bills', defaultUnit: 'Month', defaultUnitPricePaisa: 100000 },
+  { id: 'prod_bill_rahim', name: "Rahim's Bill", nameBn: 'রাহিমের বিল', parentCategory: 'Monthly Bills', defaultUnit: 'Month', defaultUnitPricePaisa: 0 },
+  { id: 'prod_bill_maid', name: 'Househelp / Maid Bill', nameBn: 'কাজের মহিলার বিল', parentCategory: 'Monthly Bills', defaultUnit: 'Month', defaultUnitPricePaisa: 0 },
+  { id: 'prod_bill_milk', name: 'Milk Bill', nameBn: 'দুধ বিল', parentCategory: 'Monthly Bills', defaultUnit: 'Month', defaultUnitPricePaisa: 0 },
 ];

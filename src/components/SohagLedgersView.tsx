@@ -6,7 +6,7 @@ import {
   bdtToPaisa,
   computeCustodialSummary,
   formatBDT,
-  formatDateBn,
+  formatDateTimeBn,
   getDhakaNowIso,
 } from '../lib/money.ts';
 import {
@@ -23,10 +23,10 @@ import type { CustodialEntry, CustodialEntryType, DirectFund } from '../types/ac
 
 const CUSTODIAL_TYPE_BN: Record<CustodialEntryType, string> = {
   opening: 'প্রারম্ভিক ব্যালেন্স',
-  deposit: 'আমানত জমা',
-  withdrawal: 'উত্তোলন / ফেরত',
-  payment_on_behalf: 'তাঁর পক্ষে পেমেন্ট',
-  transfer: 'ট্রান্সফার',
+  deposit: 'আমানত জমা (ব্যাংক +)',
+  withdrawal: 'উত্তোলন / ফেরত (ব্যাংক -)',
+  payment_on_behalf: 'তাঁর পক্ষে পেমেন্ট (ব্যাংক -)',
+  transfer: 'বাইরে পাঠানো / ট্রান্সফার (ব্যাংক -)',
 };
 
 export function SohagLedgersView() {
@@ -59,11 +59,13 @@ export function SohagLedgersView() {
   const [expAmount, setExpAmount] = useState('');
   const [expDesc, setExpDesc] = useState('');
   const [expAccountId, setExpAccountId] = useState('');
+  const [expDate, setExpDate] = useState(() => getDhakaNowIso().slice(0, 16));
 
   // Custodial entry
   const [custType, setCustType] = useState<CustodialEntryType>('deposit');
   const [custAmount, setCustAmount] = useState('');
   const [custAccountId, setCustAccountId] = useState('');
+  const [custAffectAccount, setCustAffectAccount] = useState(true);
   const [custRecipient, setCustRecipient] = useState('');
   const [custMethod, setCustMethod] = useState('Bank Transfer');
   const [custRef, setCustRef] = useState('');
@@ -131,7 +133,7 @@ export function SohagLedgersView() {
       await addDirectFundExpense(actor, {
         fundId,
         amountPaisa: bdtToPaisa(expAmount),
-        occurredAt: getDhakaNowIso(),
+        occurredAt: expDate.length === 16 ? `${expDate}:00+06:00` : expDate,
         accountId: expAccountId || accounts[0]?.id || '',
         description: expDesc,
       });
@@ -189,6 +191,7 @@ export function SohagLedgersView() {
         reference: custRef,
         occurredAt: custDate.length === 16 ? `${custDate}:00+06:00` : custDate,
         notes: custNotes,
+        affectAccountBalance: custType === 'opening' ? custAffectAccount : true,
       });
       setCustAmount('');
       setCustRecipient('');
@@ -352,7 +355,7 @@ export function SohagLedgersView() {
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                     <div>
                       <div className="text-xs text-stone-500">
-                        {f.category} · {formatDateBn(f.receivedAt)} · {getAccountName(f.receivingAccountId)}
+                        {f.category} · {formatDateTimeBn(f.receivedAt, useBengaliDigits)} · {getAccountName(f.receivingAccountId)}
                       </div>
                       <h3 className="text-base font-bold">{f.purpose}</h3>
                     </div>
@@ -415,7 +418,7 @@ export function SohagLedgersView() {
                       {f.expenses.map((ex) => (
                         <div key={ex.id} className="flex justify-between text-xs border-b border-stone-100 dark:border-[#182E27] py-1">
                           <span>
-                            {formatDateBn(ex.occurredAt)} — {ex.description}
+                            {formatDateTimeBn(ex.occurredAt, useBengaliDigits)} — {ex.description}
                           </span>
                           <span className="font-numeric font-semibold">
                             {formatBDT(ex.amountPaisa, useBengaliDigits)}
@@ -462,7 +465,7 @@ export function SohagLedgersView() {
                       {activeFundId === f.id && (
                         <form
                           onSubmit={(e) => handleAddFundExpense(e, f.id)}
-                          className="grid grid-cols-1 sm:grid-cols-4 gap-2 pt-2"
+                          className="grid grid-cols-1 sm:grid-cols-5 gap-2 pt-2"
                         >
                           <input
                             type="number"
@@ -493,6 +496,12 @@ export function SohagLedgersView() {
                               </option>
                             ))}
                           </select>
+                          <input
+                            type="datetime-local"
+                            value={expDate}
+                            onChange={(e) => setExpDate(e.target.value)}
+                            className="px-2.5 py-2 rounded-lg border border-stone-200 dark:border-[#1E3A32] bg-stone-50 dark:bg-[#0B1411] text-xs"
+                          />
                           <button
                             type="submit"
                             disabled={busy}
@@ -519,7 +528,7 @@ export function SohagLedgersView() {
             <div className="text-xs text-amber-900 dark:text-amber-200 space-y-1">
               <div className="font-bold">কাস্টোডিয়াল ব্যালেন্স পৃথকীকরণ নীতি</div>
               <p>
-                সোহাগ ভাইয়ের গচ্ছিত অর্থ কখনোই আপনার ব্যক্তিগত আয় বা নিট সম্পদে যোগ হয় না। তবে ব্যাংক ব্যালেন্সের সাথে মিলিয়ে দেখার জন্য নিচে প্রতিটি অ্যাকাউন্টে তাঁর আমানতের পরিমাণ আলাদাভাবে প্রদর্শিত হয়েছে।
+                সোহাগ ভাইয়ের ব্যালেন্সে যা যুক্ত হবে বা বের হবে তা একান্তই ভাইয়ের হিসাব (আপনার ব্যক্তিগত আয় বা নিট সম্পদ নয়)। তবে টাকা আপনার ব্যাংক বা নির্বাচিত অ্যাকাউন্টেই জমা/সমন্বিত থাকবে এবং নিচের টেবিলে ভাইয়ের গচ্ছিত ও আপনার নিজস্ব অর্থ আলাদাভাবে দেখাবে।
               </p>
             </div>
           </div>
@@ -536,11 +545,11 @@ export function SohagLedgersView() {
                   onChange={(e) => setCustType(e.target.value as CustodialEntryType)}
                   className="w-full px-3 py-2 rounded-lg border border-stone-200 dark:border-[#1E3A32] bg-stone-50 dark:bg-[#0B1411] text-sm"
                 >
-                  <option value="deposit">নতুন আমানত জমা (Deposit)</option>
-                  <option value="opening">প্রারম্ভিক ব্যালেন্স (Opening Balance)</option>
-                  <option value="withdrawal">উত্তোলন / ফেরত (Withdrawal)</option>
-                  <option value="payment_on_behalf">তাঁর পক্ষে পেমেন্ট (Payment on Behalf)</option>
-                  <option value="transfer">ট্রান্সফার (Transfer)</option>
+                  <option value="deposit">নতুন আমানত জমা (ব্যাংকে জমা +)</option>
+                  <option value="opening">প্রারম্ভিক ব্যালেন্স (শুরুর গচ্ছিত)</option>
+                  <option value="withdrawal">উত্তোলন / ফেরত (ব্যাংক থেকে বাদ -)</option>
+                  <option value="payment_on_behalf">তাঁর পক্ষে পেমেন্ট (ব্যাংক থেকে বাদ -)</option>
+                  <option value="transfer">বাইরে পাঠানো / ট্রান্সফার (ব্যাংক থেকে বাদ -)</option>
                 </select>
                 <input
                   type="number"
@@ -563,6 +572,19 @@ export function SohagLedgersView() {
                     </option>
                   ))}
                 </select>
+                {custType === 'opening' && (
+                  <label className="flex items-start gap-2 text-xs text-stone-600 dark:text-stone-300 bg-stone-50 dark:bg-[#0B1411] p-2.5 rounded-lg border border-stone-200 dark:border-[#1E3A32]">
+                    <input
+                      type="checkbox"
+                      checked={custAffectAccount}
+                      onChange={(e) => setCustAffectAccount(e.target.checked)}
+                      className="mt-0.5"
+                    />
+                    <span>
+                      ব্যাংক/অ্যাকাউন্টের বর্তমান ব্যালেন্সেও যোগ করুন (ব্যাংকের শুরুর ব্যালেন্সে ভাইয়ের টাকা আগে থেকেই ধরা থাকলে আনচেক রাখুন)
+                    </span>
+                  </label>
+                )}
                 <input
                   type="text"
                   value={custRecipient}
@@ -663,7 +685,7 @@ export function SohagLedgersView() {
                         <div key={e.id} className="py-2.5 flex items-center justify-between gap-2">
                           <div className="min-w-0">
                             <div className="font-semibold">
-                              {formatDateBn(e.occurredAt)} · {CUSTODIAL_TYPE_BN[e.entryType] ?? e.entryType} ·{' '}
+                              {formatDateTimeBn(e.occurredAt, useBengaliDigits)} · {CUSTODIAL_TYPE_BN[e.entryType] ?? e.entryType} ·{' '}
                               {getAccountName(e.accountId)}
                             </div>
                             <div className="text-xs text-stone-500 truncate">
@@ -722,10 +744,9 @@ export function SohagLedgersView() {
                 useBengaliDigits
               )}`
             : deleteTarget?.kind === 'custodial'
-            ? `${CUSTODIAL_TYPE_BN[deleteTarget.entry.entryType]} · ${formatBDT(
-                deleteTarget.entry.amountPaisa,
-                useBengaliDigits
-              )}`
+            ? `${formatDateTimeBn(deleteTarget.entry.occurredAt, useBengaliDigits)} · ${
+                CUSTODIAL_TYPE_BN[deleteTarget.entry.entryType]
+              } · ${formatBDT(deleteTarget.entry.amountPaisa, useBengaliDigits)}`
             : undefined
         }
         busy={deleteBusy}

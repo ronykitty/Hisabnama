@@ -1,5 +1,7 @@
 import { useMemo, useState } from 'react';
 import {
+  Area,
+  AreaChart,
   Bar,
   BarChart,
   CartesianGrid,
@@ -21,15 +23,30 @@ import {
 import { useHisab } from '../context/HisabContext.tsx';
 import {
   computeIncomeVsExpenseSummary,
+  computeMonthlyGroceryReport,
   formatBDT,
   formatMonthLabelBn,
-  getDhakaMonthKey,
   getPreviousMonthKey,
   paisaToBdtNumber,
+  toBengaliDigits,
 } from '../lib/money.ts';
+import { GROCERY_CATEGORY_BN } from '../lib/seedData.ts';
 import { loadRealisticSampleData } from '../lib/ledgerService.ts';
 
-const CHART_COLORS = ['#0B5D4B', '#F2A93B', '#1D7874', '#4B7F52', '#8F5C38', '#475569'];
+const CHART_COLORS = ['#0B5D4B', '#F2A93B', '#0EA5E9', '#8B5CF6', '#EC4899', '#64748B'];
+
+function formatCompactAxisBdt(value: number, useBengaliDigits: boolean): string {
+  const abs = Math.abs(value);
+  let out = '';
+  if (abs >= 100000) {
+    out = `৳${(value / 100000).toFixed(1).replace(/\.0$/, '')}L`;
+  } else if (abs >= 1000) {
+    out = `৳${(value / 1000).toFixed(0)}k`;
+  } else {
+    out = `৳${Math.round(value)}`;
+  }
+  return useBengaliDigits ? toBengaliDigits(out) : out;
+}
 
 export function DashboardView({ onOpenQuickAdd }: { onOpenQuickAdd: () => void }) {
   const {
@@ -44,6 +61,9 @@ export function DashboardView({ onOpenQuickAdd }: { onOpenQuickAdd: () => void }
   } = useHisab();
 
   const [rangeFilter, setRangeFilter] = useState<'current_month' | 'prev_month' | 'current_year' | 'prev_year' | 'all'>('current_month');
+  const [trendMode, setTrendMode] = useState<'area' | 'bar'>('area');
+  const [donutScope, setDonutScope] = useState<'personal' | 'grocery'>('personal');
+  const [activeSliceIdx, setActiveSliceIdx] = useState<number | null>(null);
   const [seeding, setSeeding] = useState(false);
 
   const currentYear = selectedMonthKey.slice(0, 4);
@@ -65,7 +85,7 @@ export function DashboardView({ onOpenQuickAdd }: { onOpenQuickAdd: () => void }
     [filteredPersonalTx]
   );
 
-  // Monthly Income vs Expense Trend (from real records)
+  // Monthly Income vs Expense & Market Trend (from real records)
   const monthlyTrendData = useMemo(() => {
     const map = new Map<string, { month: string; income: number; expense: number; grocery: number }>();
     for (const tx of personalTransactions) {
@@ -95,6 +115,9 @@ export function DashboardView({ onOpenQuickAdd }: { onOpenQuickAdd: () => void }
       .slice(-6)
       .map((item) => ({
         ...item,
+        income: Math.round(item.income),
+        expense: Math.round(item.expense),
+        grocery: Math.round(item.grocery),
         label: formatMonthLabelBn(item.month),
       }));
   }, [personalTransactions, groceryPurchases]);
@@ -112,6 +135,27 @@ export function DashboardView({ onOpenQuickAdd }: { onOpenQuickAdd: () => void }
       .sort((a, b) => b.value - a.value)
       .slice(0, 6);
   }, [filteredPersonalTx]);
+
+  const groceryDonutData = useMemo(() => {
+    const rep = computeMonthlyGroceryReport(groceryPurchases, selectedMonthKey);
+    return rep.categoryTotals
+      .map((ct) => ({
+        name: GROCERY_CATEGORY_BN[ct.category] ?? ct.category,
+        value: Math.round(paisaToBdtNumber(ct.totalSpentPaisa)),
+      }))
+      .filter((d) => d.value > 0)
+      .slice(0, 6);
+  }, [groceryPurchases, selectedMonthKey]);
+
+  const activeDonutData = donutScope === 'personal' ? categoryExpenseData : groceryDonutData;
+  const activeDonutTotal = useMemo(
+    () => activeDonutData.reduce((s, d) => s + d.value, 0),
+    [activeDonutData]
+  );
+  const focusedSlice =
+    activeSliceIdx !== null && activeDonutData[activeSliceIdx]
+      ? activeDonutData[activeSliceIdx]
+      : null;
 
   const hasAnyData = personalTransactions.length > 0 || groceryPurchases.length > 0;
 
@@ -179,7 +223,7 @@ export function DashboardView({ onOpenQuickAdd }: { onOpenQuickAdd: () => void }
           <div className="space-y-1">
             <h2 className="text-base font-bold">আপনার খাতা এখন খালি — প্রথম হিসাব শুরু করুন</h2>
             <p className="text-xs text-stone-500 dark:text-stone-400">
-              আপনার সকল ক্যাটাগরি, অ্যাকাউন্ট এবং ৪৮টি বাজার পণ্য স্বয়ংক্রিয়ভাবে প্রস্তুত রয়েছে। চাইলে বাস্তবভিত্তিক নমুনা ডেটা লোড করে পুরো সিস্টেম যাচাই করতে পারেন।
+              আপনার সকল ক্যাটাগরি, অ্যাকাউন্ট এবং বাজার পণ্য প্রস্তুত রয়েছে। চাইলে নমুনা ডেটা লোড করে যাচাই করতে পারেন, অথবা সরাসরি হিসাব শুরু করুন।
             </p>
           </div>
           <div className="flex items-center gap-3 shrink-0">
@@ -227,7 +271,7 @@ export function DashboardView({ onOpenQuickAdd }: { onOpenQuickAdd: () => void }
                 {formatBDT(activePersonalSummary.totalExpensePaisa, useBengaliDigits)}
               </div>
               <div className="text-xs text-stone-500 dark:text-stone-400">
-                ভ্রমণ ও ব্যক্তিগত খরচ
+                ভ্রমণ, মেডিক্যাল ও ব্যক্তিগত খরচ
               </div>
             </div>
 
@@ -286,7 +330,7 @@ export function DashboardView({ onOpenQuickAdd }: { onOpenQuickAdd: () => void }
             {canView('grocery') && (
               <>
                 <div className="bg-white dark:bg-[#10211C] border border-stone-200 dark:border-[#1E3A32] rounded-2xl p-5 space-y-1.5">
-                  <div className="text-xs text-stone-500 dark:text-stone-400">মাসিক বাজার (চলতি মাস)</div>
+                  <div className="text-xs text-stone-500 dark:text-stone-400">মাসিক বাজার ও বিল</div>
                   <div className="text-xl font-bold font-numeric">
                     {formatBDT(summaries.monthGroceryTotalPaisa, useBengaliDigits)}
                   </div>
@@ -383,89 +427,345 @@ export function DashboardView({ onOpenQuickAdd }: { onOpenQuickAdd: () => void }
         </section>
       )}
 
-      {/* 4. DYNAMIC CHARTS */}
-      <section className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-        <div className="lg:col-span-7 bg-white dark:bg-[#10211C] border border-stone-200 dark:border-[#1E3A32] rounded-2xl p-6 space-y-4">
-          <div className="flex items-center justify-between">
+      {/* 4. MODERN EXECUTIVE ANALYTICS CHARTS */}
+      <section className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
+        {/* Cashflow Trend Card */}
+        <div className="lg:col-span-7 bg-white dark:bg-[#10211C] border border-stone-200 dark:border-[#1E3A32] rounded-2xl p-6 flex flex-col justify-between gap-5">
+          <div className="flex flex-wrap items-start justify-between gap-3">
             <div>
-              <h3 className="text-base font-bold">মাসিক আয়, ব্যয় ও বাজার প্রবণতা</h3>
-              <p className="text-xs text-stone-500 dark:text-stone-400">
-                সরাসরি ডেটাবেস লেনদেন থেকে নির্মিত (BDT)
-              </p>
+              <h3 className="text-base font-bold tracking-tight">আর্থিক প্রবাহ ও মাসিক প্রবণতা</h3>
+              <div className="flex flex-wrap items-center gap-3 text-xs text-stone-500 dark:text-stone-400 mt-1">
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="w-2.5 h-2.5 rounded-full bg-[#0B5D4B]" /> ব্যক্তিগত আয়
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="w-2.5 h-2.5 rounded-full bg-[#E11D48]" /> ব্যক্তিগত ব্যয়
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="w-2.5 h-2.5 rounded-full bg-[#F2A93B]" /> বাজার ও বিল
+                </span>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-1 p-1 bg-stone-100 dark:bg-[#0B1411] rounded-xl border border-stone-200/70 dark:border-[#1E3A32]">
+              <button
+                type="button"
+                onClick={() => setTrendMode('area')}
+                className={`px-2.5 py-1 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
+                  trendMode === 'area'
+                    ? 'bg-white dark:bg-[#0B5D4B] text-[#10211C] dark:text-white shadow-xs'
+                    : 'text-stone-500 dark:text-stone-400'
+                }`}
+              >
+                স্মার্ট কার্ভ
+              </button>
+              <button
+                type="button"
+                onClick={() => setTrendMode('bar')}
+                className={`px-2.5 py-1 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
+                  trendMode === 'bar'
+                    ? 'bg-white dark:bg-[#0B5D4B] text-[#10211C] dark:text-white shadow-xs'
+                    : 'text-stone-500 dark:text-stone-400'
+                }`}
+              >
+                কলাম তুলনা
+              </button>
             </div>
           </div>
+
           {monthlyTrendData.length === 0 ? (
-            <div className="h-64 flex items-center justify-center text-xs text-stone-400">
+            <div className="h-72 flex items-center justify-center text-xs text-stone-400 border border-dashed border-stone-200 dark:border-[#1E3A32] rounded-xl">
               এখনো কোনো মাসিক লেনদেন নেই — নতুন এন্ট্রি যোগ করলে গ্রাফ দেখা যাবে
             </div>
           ) : (
-            <div className="h-64 w-full">
+            <div className="h-72 w-full">
               <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={monthlyTrendData}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#e5e7eb" opacity={0.4} />
-                  <XAxis dataKey="label" tick={{ fontSize: 11 }} />
-                  <YAxis tick={{ fontSize: 11 }} />
-                  <Tooltip />
-                  <Bar dataKey="income" name="ব্যক্তিগত আয়" fill="#0B5D4B" radius={[4, 4, 0, 0]} />
-                  <Bar dataKey="expense" name="ব্যক্তিগত ব্যয়" fill="#DC2626" radius={[4, 4, 0, 0]} />
-                  <Bar dataKey="grocery" name="মাসিক বাজার" fill="#F2A93B" radius={[4, 4, 0, 0]} />
-                </BarChart>
+                {trendMode === 'area' ? (
+                  <AreaChart data={monthlyTrendData} margin={{ top: 10, right: 12, left: -6, bottom: 0 }}>
+                    <defs>
+                      <linearGradient id="gradIncome" x1="0" y1="0" x2="0" y2="1">
+                        <stop offset="5%" stopColor="#0B5D4B" stopOpacity={0.32} />
+                        <stop offset="95%" stopColor="#0B5D4B" stopOpacity={0.0} />
+                      </linearGradient>
+                      <linearGradient id="gradExpense" x1="0" y1="0" x2="0" y2="1">
+                        <stop offset="5%" stopColor="#E11D48" stopOpacity={0.22} />
+                        <stop offset="95%" stopColor="#E11D48" stopOpacity={0.0} />
+                      </linearGradient>
+                      <linearGradient id="gradGrocery" x1="0" y1="0" x2="0" y2="1">
+                        <stop offset="5%" stopColor="#F2A93B" stopOpacity={0.25} />
+                        <stop offset="95%" stopColor="#F2A93B" stopOpacity={0.0} />
+                      </linearGradient>
+                    </defs>
+                    <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#94a3b8" strokeOpacity={0.18} />
+                    <XAxis
+                      dataKey="label"
+                      axisLine={false}
+                      tickLine={false}
+                      tick={{ fontSize: 11, fill: '#64748b' }}
+                      dy={6}
+                    />
+                    <YAxis
+                      axisLine={false}
+                      tickLine={false}
+                      tick={{ fontSize: 11, fill: '#64748b' }}
+                      tickFormatter={(v) => formatCompactAxisBdt(Number(v), useBengaliDigits)}
+                    />
+                    <Tooltip
+                      content={({ active, payload, label }) => {
+                        if (!active || !payload || payload.length === 0) return null;
+                        const row = payload[0]?.payload as
+                          | { income: number; expense: number; grocery: number }
+                          | undefined;
+                        const net = (row?.income ?? 0) - (row?.expense ?? 0);
+                        return (
+                          <div className="bg-white/95 dark:bg-[#0D1A15]/95 backdrop-blur-md border border-stone-200 dark:border-[#1E3A32] rounded-xl p-3 shadow-lg text-xs space-y-1.5 min-w-44">
+                            <div className="font-bold text-[#10211C] dark:text-[#EEF2EF] border-b border-stone-100 dark:border-[#1E3A32] pb-1">
+                              {label}
+                            </div>
+                            {payload.map((entry) => (
+                              <div key={String(entry.dataKey)} className="flex items-center justify-between gap-4">
+                                <span className="flex items-center gap-1.5 text-stone-600 dark:text-stone-300">
+                                  <span
+                                    className="w-2 h-2 rounded-full"
+                                    style={{ backgroundColor: entry.color }}
+                                  />
+                                  {entry.name}
+                                </span>
+                                <span className="font-numeric font-bold text-[#10211C] dark:text-white">
+                                  {formatBDT(Number(entry.value ?? 0) * 100, useBengaliDigits)}
+                                </span>
+                              </div>
+                            ))}
+                            <div className="pt-1 border-t border-stone-100 dark:border-[#1E3A32] flex items-center justify-between font-semibold">
+                              <span className="text-stone-500">ব্যক্তিগত নিট</span>
+                              <span
+                                className={`font-numeric ${
+                                  net >= 0 ? 'text-emerald-700 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'
+                                }`}
+                              >
+                                {net >= 0 ? '+' : ''}
+                                {formatBDT(net * 100, useBengaliDigits)}
+                              </span>
+                            </div>
+                          </div>
+                        );
+                      }}
+                    />
+                    <Area
+                      type="monotone"
+                      dataKey="income"
+                      name="ব্যক্তিগত আয়"
+                      stroke="#0B5D4B"
+                      strokeWidth={2.5}
+                      fillOpacity={1}
+                      fill="url(#gradIncome)"
+                      activeDot={{ r: 5, strokeWidth: 2, stroke: '#fff' }}
+                    />
+                    <Area
+                      type="monotone"
+                      dataKey="expense"
+                      name="ব্যক্তিগত ব্যয়"
+                      stroke="#E11D48"
+                      strokeWidth={2.2}
+                      fillOpacity={1}
+                      fill="url(#gradExpense)"
+                      activeDot={{ r: 5, strokeWidth: 2, stroke: '#fff' }}
+                    />
+                    <Area
+                      type="monotone"
+                      dataKey="grocery"
+                      name="বাজার ও বিল"
+                      stroke="#F2A93B"
+                      strokeWidth={2.2}
+                      fillOpacity={1}
+                      fill="url(#gradGrocery)"
+                      activeDot={{ r: 5, strokeWidth: 2, stroke: '#fff' }}
+                    />
+                  </AreaChart>
+                ) : (
+                  <BarChart data={monthlyTrendData} margin={{ top: 10, right: 12, left: -6, bottom: 0 }} barGap={6}>
+                    <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#94a3b8" strokeOpacity={0.18} />
+                    <XAxis
+                      dataKey="label"
+                      axisLine={false}
+                      tickLine={false}
+                      tick={{ fontSize: 11, fill: '#64748b' }}
+                      dy={6}
+                    />
+                    <YAxis
+                      axisLine={false}
+                      tickLine={false}
+                      tick={{ fontSize: 11, fill: '#64748b' }}
+                      tickFormatter={(v) => formatCompactAxisBdt(Number(v), useBengaliDigits)}
+                    />
+                    <Tooltip
+                      cursor={{ fill: 'rgba(11, 93, 75, 0.06)' }}
+                      content={({ active, payload, label }) => {
+                        if (!active || !payload || payload.length === 0) return null;
+                        return (
+                          <div className="bg-white/95 dark:bg-[#0D1A15]/95 backdrop-blur-md border border-stone-200 dark:border-[#1E3A32] rounded-xl p-3 shadow-lg text-xs space-y-1.5 min-w-44">
+                            <div className="font-bold text-[#10211C] dark:text-[#EEF2EF] border-b border-stone-100 dark:border-[#1E3A32] pb-1">
+                              {label}
+                            </div>
+                            {payload.map((entry) => (
+                              <div key={String(entry.dataKey)} className="flex items-center justify-between gap-4">
+                                <span className="flex items-center gap-1.5 text-stone-600 dark:text-stone-300">
+                                  <span
+                                    className="w-2 h-2 rounded-full"
+                                    style={{ backgroundColor: entry.color }}
+                                  />
+                                  {entry.name}
+                                </span>
+                                <span className="font-numeric font-bold text-[#10211C] dark:text-white">
+                                  {formatBDT(Number(entry.value ?? 0) * 100, useBengaliDigits)}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        );
+                      }}
+                    />
+                    <Bar dataKey="income" name="ব্যক্তিগত আয়" fill="#0B5D4B" radius={[6, 6, 0, 0]} maxBarSize={24} />
+                    <Bar dataKey="expense" name="ব্যক্তিগত ব্যয়" fill="#E11D48" radius={[6, 6, 0, 0]} maxBarSize={24} />
+                    <Bar dataKey="grocery" name="বাজার ও বিল" fill="#F2A93B" radius={[6, 6, 0, 0]} maxBarSize={24} />
+                  </BarChart>
+                )}
               </ResponsiveContainer>
             </div>
           )}
         </div>
 
-        <div className="lg:col-span-5 bg-white dark:bg-[#10211C] border border-stone-200 dark:border-[#1E3A32] rounded-2xl p-6 space-y-4">
-          <div>
-            <h3 className="text-base font-bold">ক্যাটাগরি অনুযায়ী ব্যক্তিগত খরচ</h3>
-            <p className="text-xs text-stone-500 dark:text-stone-400">
-              নির্বাচিত সময়সীমার শীর্ষ ব্যয়ের খাতসমূহ
-            </p>
+        {/* Modern Interactive Donut + Proportion Bars */}
+        <div className="lg:col-span-5 bg-white dark:bg-[#10211C] border border-stone-200 dark:border-[#1E3A32] rounded-2xl p-6 flex flex-col justify-between gap-4">
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div>
+              <h3 className="text-base font-bold tracking-tight">খরচের খাত বিভাজন</h3>
+              <p className="text-xs text-stone-500 dark:text-stone-400">
+                শীর্ষ খাতসমূহের অনুপাত বিশ্লেষণ
+              </p>
+            </div>
+            <div className="flex items-center gap-1 p-1 bg-stone-100 dark:bg-[#0B1411] rounded-xl border border-stone-200/70 dark:border-[#1E3A32]">
+              <button
+                type="button"
+                onClick={() => {
+                  setDonutScope('personal');
+                  setActiveSliceIdx(null);
+                }}
+                className={`px-2.5 py-1 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
+                  donutScope === 'personal'
+                    ? 'bg-white dark:bg-[#0B5D4B] text-[#10211C] dark:text-white shadow-xs'
+                    : 'text-stone-500 dark:text-stone-400'
+                }`}
+              >
+                ব্যক্তিগত
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setDonutScope('grocery');
+                  setActiveSliceIdx(null);
+                }}
+                className={`px-2.5 py-1 rounded-lg text-xs font-semibold transition-colors whitespace-nowrap ${
+                  donutScope === 'grocery'
+                    ? 'bg-white dark:bg-[#0B5D4B] text-[#10211C] dark:text-white shadow-xs'
+                    : 'text-stone-500 dark:text-stone-400'
+                }`}
+              >
+                বাজার ও বিল
+              </button>
+            </div>
           </div>
-          {categoryExpenseData.length === 0 ? (
-            <div className="h-64 flex items-center justify-center text-xs text-stone-400">
-              এই সময়সীমায় কোনো ব্যক্তিগত খরচ নেই
+
+          {activeDonutData.length === 0 ? (
+            <div className="h-60 flex items-center justify-center text-xs text-stone-400 border border-dashed border-stone-200 dark:border-[#1E3A32] rounded-xl">
+              এই সময়সীমায় কোনো খরচের তথ্য নেই
             </div>
           ) : (
-            <div className="h-64 w-full">
-              <ResponsiveContainer width="100%" height="100%">
-                <PieChart>
-                  <Pie
-                    data={categoryExpenseData}
-                    dataKey="value"
-                    nameKey="name"
-                    cx="50%"
-                    cy="50%"
-                    innerRadius={48}
-                    outerRadius={82}
-                    paddingAngle={2}
-                  >
-                    {categoryExpenseData.map((_, i) => (
-                      <Cell key={i} fill={CHART_COLORS[i % CHART_COLORS.length]} />
-                    ))}
-                  </Pie>
-                  <Tooltip />
-                </PieChart>
-              </ResponsiveContainer>
-            </div>
-          )}
-          {categoryExpenseData.length > 0 && (
-            <div className="space-y-1.5 pt-2 border-t border-stone-100 dark:border-[#1E3A32]">
-              {categoryExpenseData.map((c, idx) => (
-                <div key={c.name} className="flex items-center justify-between text-xs">
-                  <span className="flex items-center gap-2 truncate">
-                    <span
-                      className="w-2.5 h-2.5 rounded-xs shrink-0"
-                      style={{ backgroundColor: CHART_COLORS[idx % CHART_COLORS.length] }}
-                    />
-                    <span className="truncate">{c.name}</span>
+            <>
+              <div className="relative h-52 w-full">
+                <ResponsiveContainer width="100%" height="100%">
+                  <PieChart>
+                    <Pie
+                      data={activeDonutData}
+                      dataKey="value"
+                      nameKey="name"
+                      cx="50%"
+                      cy="50%"
+                      innerRadius={62}
+                      outerRadius={86}
+                      paddingAngle={3}
+                      cornerRadius={6}
+                      stroke="none"
+                      onMouseEnter={(_, index) => setActiveSliceIdx(index)}
+                      onMouseLeave={() => setActiveSliceIdx(null)}
+                    >
+                      {activeDonutData.map((_, i) => (
+                        <Cell
+                          key={i}
+                          fill={CHART_COLORS[i % CHART_COLORS.length]}
+                          opacity={activeSliceIdx === null || activeSliceIdx === i ? 1 : 0.45}
+                        />
+                      ))}
+                    </Pie>
+                  </PieChart>
+                </ResponsiveContainer>
+
+                {/* Live Center Metric Readout */}
+                <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center text-center px-6">
+                  <span className="text-[11px] font-medium text-stone-500 dark:text-stone-400 truncate max-w-[125px]">
+                    {focusedSlice ? focusedSlice.name : 'মোট ব্যয়'}
                   </span>
-                  <span className="font-numeric font-semibold">
-                    {formatBDT(c.value * 100, useBengaliDigits)}
+                  <span className="text-base font-bold font-numeric text-[#10211C] dark:text-white mt-0.5">
+                    {formatBDT((focusedSlice ? focusedSlice.value : activeDonutTotal) * 100, useBengaliDigits)}
                   </span>
+                  {focusedSlice && activeDonutTotal > 0 && (
+                    <span className="text-[11px] font-semibold font-numeric text-[#0B5D4B] dark:text-emerald-400">
+                      {useBengaliDigits
+                        ? toBengaliDigits(Math.round((focusedSlice.value / activeDonutTotal) * 100))
+                        : Math.round((focusedSlice.value / activeDonutTotal) * 100)}
+                      %
+                    </span>
+                  )}
                 </div>
-              ))}
-            </div>
+              </div>
+
+              <div className="space-y-2.5 pt-2 border-t border-stone-100 dark:border-[#1E3A32]">
+                {activeDonutData.map((c, idx) => {
+                  const pct = activeDonutTotal > 0 ? Math.round((c.value / activeDonutTotal) * 100) : 0;
+                  const color = CHART_COLORS[idx % CHART_COLORS.length];
+                  return (
+                    <div
+                      key={c.name}
+                      onMouseEnter={() => setActiveSliceIdx(idx)}
+                      onMouseLeave={() => setActiveSliceIdx(null)}
+                      className="space-y-1 cursor-default"
+                    >
+                      <div className="flex items-center justify-between text-xs gap-2">
+                        <span className="flex items-center gap-2 truncate">
+                          <span
+                            className="w-2.5 h-2.5 rounded-full shrink-0"
+                            style={{ backgroundColor: color }}
+                          />
+                          <span className="truncate font-medium">{c.name}</span>
+                        </span>
+                        <span className="font-numeric font-semibold whitespace-nowrap">
+                          {formatBDT(c.value * 100, useBengaliDigits)}{' '}
+                          <span className="text-stone-400 font-normal">
+                            ({useBengaliDigits ? toBengaliDigits(pct) : pct}%)
+                          </span>
+                        </span>
+                      </div>
+                      <div className="h-1.5 w-full rounded-full bg-stone-100 dark:bg-[#172D26] overflow-hidden">
+                        <div
+                          className="h-full rounded-full transition-all duration-300"
+                          style={{ width: `${Math.max(4, pct)}%`, backgroundColor: color }}
+                        />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </>
           )}
         </div>
       </section>

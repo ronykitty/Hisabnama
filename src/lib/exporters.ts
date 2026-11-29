@@ -1,8 +1,21 @@
 import * as XLSX from 'xlsx';
 import { jsPDF } from 'jspdf';
-import { formatBDT, formatMonthLabelBn, toBengaliDigits } from './money.ts';
+import {
+  formatBDT,
+  formatDateBn,
+  formatDateTimeBn,
+  formatMonthLabelBn,
+  getDhakaNowIso,
+  toBengaliDigits,
+} from './money.ts';
 import { GROCERY_CATEGORY_BN } from './seedData.ts';
-import type { MonthlyGroceryReport, GrocerySettlement } from '../types/accounting.ts';
+import type {
+  DailyGroceryReport,
+  FinancialAccount,
+  GroceryPurchase,
+  GrocerySettlement,
+  MonthlyGroceryReport,
+} from '../types/accounting.ts';
 
 function triggerBlobDownload(blob: Blob, filename: string) {
   const url = URL.createObjectURL(blob);
@@ -189,6 +202,68 @@ function drawRoundedRect(
   ctx.closePath();
 }
 
+function drawBrandMarkOnCanvas(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  size: number
+) {
+  const s = size / 64;
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(s, s);
+
+  // White rounded badge so logo pops against #0B5D4B header
+  ctx.fillStyle = '#FFFFFF';
+  drawRoundedRect(ctx, 0, 0, 64, 64, 14);
+  ctx.fill();
+
+  // Left & right ledger pages in Ledger Green
+  ctx.fillStyle = '#0B5D4B';
+  ctx.beginPath();
+  ctx.moveTo(15, 21);
+  ctx.quadraticCurveTo(15, 18, 18, 18);
+  ctx.lineTo(29.5, 18);
+  ctx.quadraticCurveTo(32, 18, 32, 20.5);
+  ctx.lineTo(32, 45.5);
+  ctx.quadraticCurveTo(32, 43.5, 30, 43.5);
+  ctx.lineTo(18, 43.5);
+  ctx.quadraticCurveTo(15, 43.5, 15, 40.5);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.beginPath();
+  ctx.moveTo(49, 21);
+  ctx.quadraticCurveTo(49, 18, 46, 18);
+  ctx.lineTo(34.5, 18);
+  ctx.quadraticCurveTo(32, 18, 32, 20.5);
+  ctx.lineTo(32, 45.5);
+  ctx.quadraticCurveTo(32, 43.5, 34, 43.5);
+  ctx.lineTo(46, 43.5);
+  ctx.quadraticCurveTo(49, 43.5, 49, 40.5);
+  ctx.closePath();
+  ctx.fill();
+
+  // Book text lines + amber accent
+  ctx.fillStyle = '#FFFFFF';
+  drawRoundedRect(ctx, 19, 24, 8.5, 2.4, 1.2);
+  ctx.fill();
+  drawRoundedRect(ctx, 19, 30, 8.5, 2.4, 1.2);
+  ctx.fill();
+  drawRoundedRect(ctx, 36.5, 24, 8.5, 2.4, 1.2);
+  ctx.fill();
+  drawRoundedRect(ctx, 36.5, 30, 8.5, 2.4, 1.2);
+  ctx.fill();
+
+  ctx.fillStyle = '#F2A93B';
+  drawRoundedRect(ctx, 19, 36, 8.5, 2.4, 1.2);
+  ctx.fill();
+  drawRoundedRect(ctx, 36.5, 36, 8.5, 2.4, 1.2);
+  ctx.fill();
+
+  ctx.restore();
+}
+
 export async function exportStructuredPdf(params: {
   filename: string;
   title: string;
@@ -209,28 +284,48 @@ export async function exportStructuredPdf(params: {
   const pages: HTMLCanvasElement[] = [];
   let current = createPageCanvas();
   pages.push(current.canvas);
+  const generatedLabel = formatDateTimeBn(getDhakaNowIso(), true);
 
   const drawHeaderBanner = (ctx: CanvasRenderingContext2D, isFirstPage: boolean) => {
+    const bannerH = isFirstPage ? 156 : 96;
     ctx.fillStyle = '#0B5D4B';
-    ctx.fillRect(0, 0, PAGE_W, isFirstPage ? 148 : 94);
+    ctx.fillRect(0, 0, PAGE_W, bannerH);
 
-    ctx.fillStyle = '#FFFFFF';
-    ctx.font = `700 32px ${FONT_FAMILY}`;
-    ctx.fillText('হিসাবনামা · HISABNAMA', MARGIN_X, 54);
-
-    ctx.font = `600 22px ${FONT_FAMILY}`;
-    ctx.fillStyle = '#E2F3EE';
-    ctx.fillText(params.title, MARGIN_X, isFirstPage ? 94 : 80);
+    // Subtle amber accent bar along bottom of header
+    ctx.fillStyle = '#F2A93B';
+    ctx.fillRect(0, bannerH - 4, PAGE_W, 4);
 
     if (isFirstPage) {
-      ctx.font = `400 18px ${FONT_FAMILY}`;
+      drawBrandMarkOnCanvas(ctx, MARGIN_X, 26, 68);
+      const textX = MARGIN_X + 86;
+
+      ctx.fillStyle = '#FFFFFF';
+      ctx.font = `700 32px ${FONT_FAMILY}`;
+      ctx.fillText('হিসাবনামা · HISABNAMA', textX, 58);
+
+      ctx.font = `600 21px ${FONT_FAMILY}`;
+      ctx.fillStyle = '#E2F3EE';
+      ctx.fillText(params.title, textX, 92);
+
+      ctx.font = `400 17px ${FONT_FAMILY}`;
       ctx.fillStyle = '#CBE7DF';
-      ctx.fillText(params.subtitle, MARGIN_X, 126);
+      ctx.fillText(params.subtitle, textX, 124);
+    } else {
+      drawBrandMarkOnCanvas(ctx, MARGIN_X, 22, 48);
+      const textX = MARGIN_X + 64;
+
+      ctx.fillStyle = '#FFFFFF';
+      ctx.font = `700 22px ${FONT_FAMILY}`;
+      ctx.fillText('হিসাবনামা · HISABNAMA', textX, 46);
+
+      ctx.font = `500 17px ${FONT_FAMILY}`;
+      ctx.fillStyle = '#E2F3EE';
+      ctx.fillText(params.title, textX, 74);
     }
   };
 
   drawHeaderBanner(current.ctx, true);
-  let y = 180;
+  let y = 186;
 
   // Optional PAID stamp
   if (params.paidSeal) {
@@ -377,9 +472,9 @@ export async function exportStructuredPdf(params: {
     ctx.stroke();
 
     ctx.fillStyle = '#6B7280';
-    ctx.font = `400 17px ${FONT_FAMILY}`;
+    ctx.font = `400 16px ${FONT_FAMILY}`;
     ctx.textAlign = 'left';
-    ctx.fillText('হিসাবনামা · ব্যক্তিগত ও পারিবারিক হিসাব ব্যবস্থাপনা', MARGIN_X, PAGE_H - 34);
+    ctx.fillText(`হিসাবনামা · তৈরি: ${generatedLabel}`, MARGIN_X, PAGE_H - 34);
     ctx.textAlign = 'right';
     ctx.fillText(
       `পৃষ্ঠা ${toBengaliDigits(idx + 1)} / ${toBengaliDigits(totalPages)}`,
@@ -417,18 +512,35 @@ export async function exportGrocerySettlementPdf(
       ? 'আংশিক পরিশোধিত'
       : 'অপরিশোধিত (UNPAID)';
 
+  const gb = report.groupedBreakdown;
+  const activeBills = gb.monthlyBillGroups
+    .filter((b) => b.totalSpentPaisa > 0)
+    .map((b) => `${b.labelBn}: ${formatBDT(b.totalSpentPaisa, true)}`)
+    .join(' · ');
+
+  const summaryLines: { label: string; value: string }[] = [
+    { label: 'কাঁচাবাজার ও দৈনিক বাজার (মাস শেষে একত্রে)', value: formatBDT(gb.kachaBazarTotalPaisa, true) },
+    { label: 'ফল কেনার খরচ', value: formatBDT(gb.fruitsTotalPaisa, true) },
+    ...(gb.medicalTotalPaisa > 0
+      ? [{ label: 'মেডিক্যাল সংক্রান্ত খরচ', value: formatBDT(gb.medicalTotalPaisa, true) }]
+      : []),
+    {
+      label: activeBills ? `মাসিক বিলসমূহ (${activeBills})` : 'মাসিক বিলসমূহ',
+      value: formatBDT(gb.monthlyBillsTotalPaisa, true),
+    },
+    { label: 'চলতি মাসের সর্বমোট খরচ', value: formatBDT(report.totalSpentPaisa, true) },
+    { label: 'পূর্বের অপরিশোধিত বকেয়া', value: formatBDT(prevUnpaid, true) },
+    { label: 'পরিশোধিত অর্থ', value: formatBDT(paid, true) },
+    { label: 'অবশিষ্ট বকেয়া', value: formatBDT(remaining, true) },
+  ];
+
   await exportStructuredPdf({
     filename: `HISABNAMA_Grocery_Statement_${report.monthKey}.pdf`,
-    title: `মাসিক বাজার ও নিষ্পত্তি বিবরণী (${formatMonthLabelBn(report.monthKey)})`,
+    title: `মাসিক বাজার, বিল ও নিষ্পত্তি বিবরণী (${formatMonthLabelBn(report.monthKey)})`,
     subtitle: `সোহাগ ভাই প্রদেয় হিসাব · অবস্থা: ${statusBn}`,
     paidSeal: status === 'PAID',
-    summaryLines: [
-      { label: 'চলতি মাসের মোট বাজার খরচ', value: formatBDT(report.totalSpentPaisa, true) },
-      { label: 'পূর্বের অপরিশোধিত বকেয়া', value: formatBDT(prevUnpaid, true) },
-      { label: 'পরিশোধিত অর্থ', value: formatBDT(paid, true) },
-      { label: 'অবশিষ্ট বকেয়া', value: formatBDT(remaining, true) },
-    ],
-    headers: ['পণ্যের নাম', 'ক্যাটাগরি', 'পরিমাণ ও একক', 'গড় দর (৳)', 'মোট টাকা (৳)'],
+    summaryLines,
+    headers: ['পণ্যের নাম / বিল', 'ক্যাটাগরি', 'পরিমাণ ও একক', 'গড় দর (৳)', 'মোট টাকা (৳)'],
     rows: report.products.map((p) => [
       `${p.productNameBn} (${p.productName})`,
       GROCERY_CATEGORY_BN[p.category] ?? p.category,
@@ -443,4 +555,93 @@ export async function exportGrocerySettlementPdf(
     remainingFormatted: formatBDT(remaining),
     status,
   };
+}
+
+export async function exportDailyGroceryPdf(
+  dailyReport: DailyGroceryReport,
+  accounts: FinancialAccount[]
+) {
+  const getAccountName = (id: string) => accounts.find((a) => a.id === id)?.name ?? 'অ্যাকাউন্ট';
+  const rows: (string | number)[][] = [];
+
+  for (const gp of dailyReport.purchases) {
+    const paymentStr =
+      gp.paymentSplits && gp.paymentSplits.length > 0
+        ? gp.paymentSplits
+            .map((sp) => `${sp.methodLabel || getAccountName(sp.accountId)} (${formatBDT(sp.amountPaisa, true)})`)
+            .join(' + ')
+        : getAccountName(gp.accountId);
+
+    for (const item of gp.items) {
+      rows.push([
+        formatDateTimeBn(gp.purchasedAt, true),
+        gp.vendorName,
+        `${item.productNameBn} (${GROCERY_CATEGORY_BN[item.category] ?? item.category})`,
+        `${toBengaliDigits(item.quantity)} ${item.unit}`,
+        formatBDT(item.unitPricePaisa, true),
+        paymentStr,
+        formatBDT(item.lineTotalPaisa, true),
+      ]);
+    }
+  }
+
+  await exportStructuredPdf({
+    filename: `HISABNAMA_Daily_Bazar_${dailyReport.dateStr}.pdf`,
+    title: `দৈনন্দিন বাজার বিবরণী (${formatDateBn(dailyReport.dateStr, true)})`,
+    subtitle: `দৈনিক ক্রয় সংখ্যা: ${toBengaliDigits(dailyReport.purchaseCount)}টি · মোট পণ্য: ${toBengaliDigits(rows.length)}টি`,
+    summaryLines: [
+      { label: 'নির্বাচিত তারিখ', value: formatDateBn(dailyReport.dateStr, true) },
+      { label: 'মোট বাজার বিল', value: formatBDT(dailyReport.totalSpentPaisa, true) },
+    ],
+    headers: ['সময়', 'দোকান / বাজার', 'পণ্য ও খাত', 'পরিমাণ', 'একক দর', 'পেমেন্ট মাধ্যম', 'মোট টাকা (৳)'],
+    rows,
+  });
+}
+
+export async function exportMonthDayWiseGroceryPdf(
+  monthKey: string,
+  purchases: GroceryPurchase[],
+  accounts: FinancialAccount[]
+) {
+  const getAccountName = (id: string) => accounts.find((a) => a.id === id)?.name ?? 'অ্যাকাউন্ট';
+  const monthPurchases = purchases
+    .filter((p) => p.monthKey === monthKey)
+    .sort((a, b) => a.purchasedAt.localeCompare(b.purchasedAt));
+
+  let monthTotal = 0;
+  const rows: (string | number)[][] = [];
+
+  for (const gp of monthPurchases) {
+    monthTotal += gp.totalAmountPaisa;
+    const paymentStr =
+      gp.paymentSplits && gp.paymentSplits.length > 0
+        ? gp.paymentSplits
+            .map((sp) => `${sp.methodLabel || getAccountName(sp.accountId)}`)
+            .join(' + ')
+        : getAccountName(gp.accountId);
+
+    for (const item of gp.items) {
+      rows.push([
+        formatDateTimeBn(gp.purchasedAt, true),
+        gp.vendorName,
+        item.productNameBn,
+        `${toBengaliDigits(item.quantity)} ${item.unit}`,
+        formatBDT(item.unitPricePaisa, true),
+        paymentStr,
+        formatBDT(item.lineTotalPaisa, true),
+      ]);
+    }
+  }
+
+  await exportStructuredPdf({
+    filename: `HISABNAMA_Daily_Log_${monthKey}.pdf`,
+    title: `তারিখভিত্তিক বিস্তারিত বাজার খতিয়ান (${formatMonthLabelBn(monthKey)})`,
+    subtitle: `সকল দিনের প্রতিটি বাজার ও পণ্যের পূর্ণাঙ্গ তালিকা`,
+    summaryLines: [
+      { label: 'মোট বাজার সংখ্যা', value: `${toBengaliDigits(monthPurchases.length)} বার` },
+      { label: 'মাসের সর্বমোট খরচ', value: formatBDT(monthTotal, true) },
+    ],
+    headers: ['তারিখ ও সময়', 'দোকান / বাজার', 'পণ্যের নাম', 'পরিমাণ', 'দর', 'পেমেন্ট', 'মোট টাকা (৳)'],
+    rows,
+  });
 }

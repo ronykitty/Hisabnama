@@ -487,7 +487,7 @@ async function applyAccountDelta(params: {
   const currentBal = Number(accData.current_balance_paisa ?? 0);
   const newBal = currentBal + params.deltaPaisa;
 
-  const { error: updErr } = await sb
+  const { data: updatedAcc, error: updErr } = await sb
     .from('accounts')
     .update({
       current_balance_paisa: newBal,
@@ -495,9 +495,14 @@ async function applyAccountDelta(params: {
     })
     .eq('id', params.accountId)
     .eq('owner_id', params.ownerId)
-    .eq('current_balance_paisa', currentBal);
+    .eq('current_balance_paisa', currentBal)
+    .select('id')
+    .maybeSingle();
 
   throwIfError(updErr, 'accounts balance update');
+  if (!updatedAcc) {
+    throw new Error('অ্যাকাউন্ট ব্যালেন্স আপডেটে সাময়িক দ্বন্দ্ব হয়েছে। অনুগ্রহ করে পুনরায় চেষ্টা করুন।');
+  }
 
   const movId = generateId('mov');
   const { error: movErr } = await sb.from('account_movements').insert({
@@ -604,9 +609,9 @@ export async function seedDefaultsIfEmpty(actor: ActorContext): Promise<void> {
   const prefix = actor.ownerId.slice(0, 8);
 
   const [accRes, catRes, prodRes] = await Promise.all([
-    sb.from('accounts').select('id').eq('owner_id', actor.ownerId).limit(1),
-    sb.from('categories').select('id').eq('owner_id', actor.ownerId).limit(1),
-    sb.from('grocery_products').select('id').eq('owner_id', actor.ownerId).limit(1),
+    sb.from('accounts').select('id').eq('owner_id', actor.ownerId),
+    sb.from('categories').select('id').eq('owner_id', actor.ownerId),
+    sb.from('grocery_products').select('id').eq('owner_id', actor.ownerId),
   ]);
 
   throwIfError(accRes.error, 'seed accounts check');
@@ -628,11 +633,13 @@ export async function seedDefaultsIfEmpty(actor: ActorContext): Promise<void> {
     throwIfError(error, 'seed accounts insert');
   }
 
-  if (!catRes.data || catRes.data.length === 0) {
-    const catRows: Record<string, unknown>[] = [];
-    for (const cat of DEFAULT_EXPENSE_CATEGORIES) {
-      const parentId = `${prefix}_${cat.id}`;
-      catRows.push({
+  // Safely insert any missing system categories (preserves existing user custom/edited rows)
+  const existingCatIds = new Set((catRes.data ?? []).map((r) => String(r.id)));
+  const missingCatRows: Record<string, unknown>[] = [];
+  for (const cat of DEFAULT_EXPENSE_CATEGORIES) {
+    const parentId = `${prefix}_${cat.id}`;
+    if (!existingCatIds.has(parentId)) {
+      missingCatRows.push({
         id: parentId,
         owner_id: actor.ownerId,
         kind: 'expense',
@@ -642,10 +649,13 @@ export async function seedDefaultsIfEmpty(actor: ActorContext): Promise<void> {
         is_system: true,
         is_active: true,
       });
-      if (cat.subcategories) {
-        for (const sub of cat.subcategories) {
-          catRows.push({
-            id: `${prefix}_${sub.id}`,
+    }
+    if (cat.subcategories) {
+      for (const sub of cat.subcategories) {
+        const subId = `${prefix}_${sub.id}`;
+        if (!existingCatIds.has(subId)) {
+          missingCatRows.push({
+            id: subId,
             owner_id: actor.ownerId,
             kind: 'expense',
             name: sub.name,
@@ -657,9 +667,12 @@ export async function seedDefaultsIfEmpty(actor: ActorContext): Promise<void> {
         }
       }
     }
-    for (const cat of DEFAULT_INCOME_CATEGORIES) {
-      catRows.push({
-        id: `${prefix}_${cat.id}`,
+  }
+  for (const cat of DEFAULT_INCOME_CATEGORIES) {
+    const catId = `${prefix}_${cat.id}`;
+    if (!existingCatIds.has(catId)) {
+      missingCatRows.push({
+        id: catId,
         owner_id: actor.ownerId,
         kind: 'income',
         name: cat.name,
@@ -669,23 +682,29 @@ export async function seedDefaultsIfEmpty(actor: ActorContext): Promise<void> {
         is_active: true,
       });
     }
-    const { error } = await sb.from('categories').upsert(catRows, { onConflict: 'id' });
+  }
+  if (missingCatRows.length > 0) {
+    const { error } = await sb.from('categories').upsert(missingCatRows, { onConflict: 'id' });
     throwIfError(error, 'seed categories insert');
   }
 
-  if (!prodRes.data || prodRes.data.length === 0) {
-    const prodRows = DEFAULT_GROCERY_PRODUCTS.map((prod) => ({
-      id: `${prefix}_${prod.id}`,
-      owner_id: actor.ownerId,
-      name: prod.name,
-      name_bn: prod.nameBn,
-      parent_category: prod.parentCategory,
-      default_unit: prod.defaultUnit,
-      default_unit_price_paisa: prod.defaultUnitPricePaisa ?? 0,
-      is_active: true,
-      is_custom: false,
-    }));
-    const { error } = await sb.from('grocery_products').upsert(prodRows, { onConflict: 'id' });
+  // Safely insert any missing default grocery/bill/medical/fruit products
+  const existingProdIds = new Set((prodRes.data ?? []).map((r) => String(r.id)));
+  const missingProdRows = DEFAULT_GROCERY_PRODUCTS.filter(
+    (prod) => !existingProdIds.has(`${prefix}_${prod.id}`)
+  ).map((prod) => ({
+    id: `${prefix}_${prod.id}`,
+    owner_id: actor.ownerId,
+    name: prod.name,
+    name_bn: prod.nameBn,
+    parent_category: prod.parentCategory,
+    default_unit: prod.defaultUnit,
+    default_unit_price_paisa: prod.defaultUnitPricePaisa ?? 0,
+    is_active: true,
+    is_custom: false,
+  }));
+  if (missingProdRows.length > 0) {
+    const { error } = await sb.from('grocery_products').upsert(missingProdRows, { onConflict: 'id' });
     throwIfError(error, 'seed grocery_products insert');
   }
 }
@@ -721,6 +740,52 @@ export async function createFinancialAccount(
   await writeAuditLog(actor, 'CREATE_ACCOUNT', 'accounts', accountId, `নতুন অ্যাকাউন্ট তৈরি: ${input.name}`);
   emitLedgerChanged();
   return accountId;
+}
+
+export async function updateAccountOpeningBalance(
+  actor: ActorContext,
+  input: {
+    accountId: string;
+    openingBalancePaisa: number;
+  }
+): Promise<void> {
+  if (!Number.isFinite(input.openingBalancePaisa) || input.openingBalancePaisa < 0) {
+    throw new Error('প্রারম্ভিক ব্যালেন্স শূন্য বা তার বেশি হতে হবে।');
+  }
+  const sb = requireSupabase();
+  const { data: accData, error: fetchErr } = await sb
+    .from('accounts')
+    .select('id, name, opening_balance_paisa, current_balance_paisa')
+    .eq('id', input.accountId)
+    .eq('owner_id', actor.ownerId)
+    .single();
+  throwIfError(fetchErr, 'updateAccountOpeningBalance fetch');
+  if (!accData) throw new Error('অ্যাকাউন্ট পাওয়া যায়নি।');
+
+  const oldOpening = Number(accData.opening_balance_paisa ?? 0);
+  const oldCurrent = Number(accData.current_balance_paisa ?? 0);
+  const delta = input.openingBalancePaisa - oldOpening;
+  const newCurrent = oldCurrent + delta;
+
+  const { error: updErr } = await sb
+    .from('accounts')
+    .update({
+      opening_balance_paisa: input.openingBalancePaisa,
+      current_balance_paisa: newCurrent,
+      updated_at: new Date().toISOString(),
+    })
+    .eq('id', input.accountId)
+    .eq('owner_id', actor.ownerId);
+  throwIfError(updErr, 'updateAccountOpeningBalance update');
+
+  await writeAuditLog(
+    actor,
+    'UPDATE_OPENING_BALANCE',
+    'accounts',
+    input.accountId,
+    `প্রারম্ভিক ব্যালেন্স আপডেট: ${accData.name}`
+  );
+  emitLedgerChanged();
 }
 
 export async function transferBetweenAccounts(
@@ -1589,7 +1654,7 @@ export async function recordGrocerySettlementPayment(
 
   if (settleRow) {
     const s = mapGrocerySettlementRow(settleRow);
-    const totalGrocery = Math.max(s.totalGroceryPaisa, input.totalGroceryPaisaForMonth);
+    const totalGrocery = input.totalGroceryPaisaForMonth;
     const prevUnpaid = input.previousUnpaidPaisa ?? s.previousUnpaidPaisa;
     const newPaid = s.paidPaisa + input.amountPaisa;
     const remaining = Math.max(0, totalGrocery + prevUnpaid - newPaid);
@@ -2017,12 +2082,14 @@ export async function recordCustodialEntry(
     reference?: string;
     occurredAt: string;
     notes?: string;
+    affectAccountBalance?: boolean;
   }
 ): Promise<string> {
   if (input.amountPaisa <= 0) throw new Error('পরিমাণ শূন্যের বেশি হতে হবে।');
   const sb = requireSupabase();
   const entryId = generateId('cust');
   const isCredit = input.entryType === 'opening' || input.entryType === 'deposit';
+  const shouldUpdateAccount = input.affectAccountBalance ?? true;
 
   const { error } = await sb.from('custodial_ledger').insert({
     id: entryId,
@@ -2039,16 +2106,18 @@ export async function recordCustodialEntry(
   });
   throwIfError(error, 'recordCustodialEntry');
 
-  await applyAccountDelta({
-    ownerId: actor.ownerId,
-    accountId: input.accountId,
-    deltaPaisa: isCredit ? input.amountPaisa : -input.amountPaisa,
-    movementType: `custodial_${input.entryType}`,
-    referenceModule: 'custodial_ledger',
-    referenceId: entryId,
-    occurredAt: input.occurredAt,
-    description: `সোহাগ ভাই কাস্টোডিয়াল (${input.entryType})${input.recipient ? ` — ${input.recipient}` : ''}`,
-  });
+  if (shouldUpdateAccount) {
+    await applyAccountDelta({
+      ownerId: actor.ownerId,
+      accountId: input.accountId,
+      deltaPaisa: isCredit ? input.amountPaisa : -input.amountPaisa,
+      movementType: `custodial_${input.entryType}`,
+      referenceModule: 'custodial_ledger',
+      referenceId: entryId,
+      occurredAt: input.occurredAt,
+      description: `সোহাগ ভাই কাস্টোডিয়াল (${input.entryType})${input.recipient ? ` — ${input.recipient}` : ''}`,
+    });
+  }
 
   await writeAuditLog(actor, 'CUSTODIAL_ENTRY', 'custodial', entryId, `কাস্টোডিয়াল এন্ট্রি: ${input.entryType}`);
   emitLedgerChanged();
@@ -2060,6 +2129,22 @@ export async function deleteCustodialEntry(
   entry: CustodialEntry
 ): Promise<void> {
   const sb = requireSupabase();
+  const { data: movRows, error: movErr } = await sb
+    .from('account_movements')
+    .select('account_id, direction, amount_paisa')
+    .eq('owner_id', actor.ownerId)
+    .eq('reference_module', 'custodial_ledger')
+    .eq('reference_id', entry.id);
+  throwIfError(movErr, 'deleteCustodialEntry movements fetch');
+
+  const netByAcc = new Map<string, number>();
+  for (const m of movRows ?? []) {
+    const accId = String(m.account_id);
+    const amt = Number(m.amount_paisa ?? 0);
+    const signed = m.direction === 'credit' ? amt : -amt;
+    netByAcc.set(accId, (netByAcc.get(accId) ?? 0) + signed);
+  }
+
   const { error: delErr } = await sb
     .from('custodial_ledger')
     .delete()
@@ -2067,17 +2152,20 @@ export async function deleteCustodialEntry(
     .eq('owner_id', actor.ownerId);
   throwIfError(delErr, 'deleteCustodialEntry');
 
-  const isCredit = entry.entryType === 'opening' || entry.entryType === 'deposit';
-  await applyAccountDelta({
-    ownerId: actor.ownerId,
-    accountId: entry.accountId,
-    deltaPaisa: isCredit ? -entry.amountPaisa : entry.amountPaisa,
-    movementType: 'custodial_entry_deleted',
-    referenceModule: 'custodial_ledger',
-    referenceId: entry.id,
-    occurredAt: getDhakaNowIso(),
-    description: `ভুল কাস্টোডিয়াল এন্ট্রি বাতিল`,
-  });
+  for (const [accId, netDelta] of netByAcc.entries()) {
+    if (netDelta !== 0) {
+      await applyAccountDelta({
+        ownerId: actor.ownerId,
+        accountId: accId,
+        deltaPaisa: -netDelta,
+        movementType: 'custodial_entry_deleted',
+        referenceModule: 'custodial_ledger',
+        referenceId: entry.id,
+        occurredAt: getDhakaNowIso(),
+        description: `ভুল কাস্টোডিয়াল এন্ট্রি বাতিল`,
+      });
+    }
+  }
 
   await writeAuditLog(actor, 'DELETE_CUSTODIAL_ENTRY', 'custodial', entry.id, `কাস্টোডিয়াল এন্ট্রি বাতিল`);
   emitLedgerChanged();
@@ -2809,4 +2897,51 @@ export async function buildWorkspaceBackupJson(ownerId: string): Promise<string>
     null,
     2
   );
+}
+
+/**
+ * Clears all demo / transactional data while preserving accounts (resetting balances to 0),
+ * personal categories, and grocery product catalog.
+ */
+export async function clearWorkspaceTransactionalData(actor: ActorContext): Promise<void> {
+  const sb = requireSupabase();
+  const deleteOrder = [
+    'trip_expenses',
+    'trips',
+    'personal_transactions',
+    'grocery_purchases',
+    'grocery_settlements',
+    'direct_funds',
+    'custodial_ledger',
+    'cash_exchanges',
+    'contacts_ledger',
+    'special_expenses',
+    'account_transfers',
+    'monthly_closings',
+    'account_movements',
+  ];
+
+  for (const tbl of deleteOrder) {
+    const { error } = await sb.from(tbl).delete().eq('owner_id', actor.ownerId);
+    throwIfError(error, `clear ${tbl}`);
+  }
+
+  const { error: resetAccErr } = await sb
+    .from('accounts')
+    .update({
+      opening_balance_paisa: 0,
+      current_balance_paisa: 0,
+      updated_at: new Date().toISOString(),
+    })
+    .eq('owner_id', actor.ownerId);
+  throwIfError(resetAccErr, 'clear reset accounts');
+
+  await writeAuditLog(
+    actor,
+    'CLEAR_WORKSPACE_DATA',
+    'admin',
+    actor.ownerId,
+    'ডেমো ও সকল লেনদেনের হিসাব ক্লিয়ার করে অ্যাকাউন্ট ব্যালেন্স ৳০ তে রিসেট করা হয়েছে'
+  );
+  emitLedgerChanged();
 }

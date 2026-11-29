@@ -2,7 +2,15 @@ import React, { useMemo, useState } from 'react';
 import { Plus, Trash2 } from 'lucide-react';
 import { useHisab } from '../context/HisabContext.tsx';
 import { ConfirmActionModal } from './ConfirmActionModal.tsx';
-import { bdtToPaisa, formatBDT, formatDateBn, getDhakaDateStr, getDhakaNowIso, toBengaliDigits } from '../lib/money.ts';
+import {
+  bdtToPaisa,
+  formatBDT,
+  formatDateBn,
+  formatDateTimeBn,
+  getDhakaDateStr,
+  getDhakaNowIso,
+  toBengaliDigits,
+} from '../lib/money.ts';
 import {
   addContactLedgerEntry,
   createContactLedger,
@@ -49,6 +57,7 @@ export function LoansSpecialView({ initialTab = 'loans' }: { initialTab?: 'loans
   const [entryType, setEntryType] = useState<'repayment' | 'additional_borrowing' | 'interest'>('repayment');
   const [entryAmount, setEntryAmount] = useState('');
   const [entryAccountId, setEntryAccountId] = useState('');
+  const [entryDate, setEntryDate] = useState(() => getDhakaNowIso().slice(0, 16));
   const [entryNotes, setEntryNotes] = useState('');
 
   // Special Expense
@@ -120,7 +129,7 @@ export function LoansSpecialView({ initialTab = 'loans' }: { initialTab?: 'loans
         entryType,
         amountPaisa: bdtToPaisa(entryAmount),
         accountId: entryType === 'interest' ? undefined : entryAccountId || accounts[0]?.id,
-        occurredAt: getDhakaNowIso(),
+        occurredAt: entryDate.length === 16 ? `${entryDate}:00+06:00` : entryDate,
         notes: entryNotes,
       });
       setEntryAmount('');
@@ -376,7 +385,7 @@ export function LoansSpecialView({ initialTab = 'loans' }: { initialTab?: 'loans
                       {c.entries.map((en) => (
                         <div key={en.id} className="flex justify-between py-1 border-b border-stone-100 dark:border-[#182E27]">
                           <span>
-                            {formatDateBn(en.occurredAt)} · {CONTACT_ENTRY_TYPE_BN[en.entryType] ?? en.entryType}{' '}
+                            {formatDateTimeBn(en.occurredAt, useBengaliDigits)} · {CONTACT_ENTRY_TYPE_BN[en.entryType] ?? en.entryType}{' '}
                             {en.notes ? `— ${en.notes}` : ''}
                           </span>
                           <span className="font-numeric font-semibold">
@@ -400,7 +409,7 @@ export function LoansSpecialView({ initialTab = 'loans' }: { initialTab?: 'loans
                       {activeLedgerId === c.id && (
                         <form
                           onSubmit={(e) => handleAddEntry(e, c.id)}
-                          className="grid grid-cols-1 sm:grid-cols-5 gap-2 mt-3"
+                          className="grid grid-cols-1 sm:grid-cols-6 gap-2 mt-3"
                         >
                           <select
                             value={entryType}
@@ -434,6 +443,12 @@ export function LoansSpecialView({ initialTab = 'loans' }: { initialTab?: 'loans
                               ))}
                             </select>
                           )}
+                          <input
+                            type="datetime-local"
+                            value={entryDate}
+                            onChange={(e) => setEntryDate(e.target.value)}
+                            className="px-2 py-2 rounded-lg border border-stone-200 dark:border-[#1E3A32] bg-stone-50 dark:bg-[#0B1411] text-xs"
+                          />
                           <input
                             type="text"
                             value={entryNotes}
@@ -583,7 +598,7 @@ export function LoansSpecialView({ initialTab = 'loans' }: { initialTab?: 'loans
                             {sp.title} · <span className="text-xs font-normal text-stone-500">{sp.category}</span>
                           </div>
                           <div className="text-xs text-stone-500">
-                            {formatDateBn(sp.occurredAt)} {sp.notes ? `· ${sp.notes}` : ''}
+                            {formatDateTimeBn(sp.occurredAt, useBengaliDigits)} {sp.notes ? `· ${sp.notes}` : ''}
                           </div>
                         </div>
                         <div className="flex items-center gap-2 shrink-0">

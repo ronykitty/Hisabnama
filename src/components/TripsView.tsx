@@ -2,7 +2,14 @@ import React, { useMemo, useState } from 'react';
 import { Compass, Plus, Trash2 } from 'lucide-react';
 import { useHisab } from '../context/HisabContext.tsx';
 import { ConfirmActionModal } from './ConfirmActionModal.tsx';
-import { bdtToPaisa, formatBDT, formatDateBn, getDhakaDateStr, getDhakaNowIso } from '../lib/money.ts';
+import {
+  bdtToPaisa,
+  formatBDT,
+  formatDateBn,
+  formatDateTimeBn,
+  getDhakaDateStr,
+  getDhakaNowIso,
+} from '../lib/money.ts';
 import { addTripExpense, createTrip, deleteTrip, deleteTripExpense } from '../lib/ledgerService.ts';
 import type { Trip, TripExpense, TripExpenseCategory } from '../types/accounting.ts';
 
@@ -381,7 +388,7 @@ export function TripsView() {
                     <table className="w-full text-left border-collapse text-sm">
                       <thead>
                         <tr className="border-b border-stone-200 dark:border-[#1E3A32] text-xs text-stone-500">
-                          <th className="py-2">তারিখ</th>
+                          <th className="py-2">তারিখ ও সময়</th>
                           <th className="py-2">খাত</th>
                           <th className="py-2">বিবরণ</th>
                           <th className="py-2 text-right">পরিমাণ</th>
@@ -392,7 +399,7 @@ export function TripsView() {
                         {activeTripExpenses.map((ex) => (
                           <tr key={ex.id}>
                             <td className="py-2.5 text-xs text-stone-500 whitespace-nowrap">
-                              {formatDateBn(ex.occurredAt)}
+                              {formatDateTimeBn(ex.occurredAt, useBengaliDigits)}
                             </td>
                             <td className="py-2.5 text-xs font-semibold">{getCategoryLabelBn(ex.category)}</td>
                             <td className="py-2.5 text-xs text-stone-600 dark:text-stone-300">
@@ -446,10 +453,9 @@ export function TripsView() {
           deleteTarget?.kind === 'trip'
             ? `${deleteTarget.trip.name} · মোট ব্যয় ${formatBDT(deleteTarget.trip.totalExpensePaisa, useBengaliDigits)}`
             : deleteTarget?.kind === 'expense'
-            ? `${getCategoryLabelBn(deleteTarget.expense.category)} · ${formatBDT(
-                deleteTarget.expense.amountPaisa,
-                useBengaliDigits
-              )}`
+            ? `${formatDateTimeBn(deleteTarget.expense.occurredAt, useBengaliDigits)} · ${getCategoryLabelBn(
+                deleteTarget.expense.category
+              )} · ${formatBDT(deleteTarget.expense.amountPaisa, useBengaliDigits)}`
             : undefined
         }
         busy={deleteBusy}

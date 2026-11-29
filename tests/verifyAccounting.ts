@@ -3,11 +3,14 @@ import {
   bdtToPaisa,
   computeAccountReconciliation,
   computeCustodialSummary,
+  computeDailyGroceryReport,
   computeDashboardSummaries,
   computeIncomeVsExpenseSummary,
   computeLineTotalPaisa,
   computeMonthlyGroceryReport,
+  computePreviousUnpaidGroceryPaisa,
   formatBDT,
+  formatDateTimeBn,
 } from '../src/lib/money.ts';
 import { createRolePermissions } from '../src/lib/permissions.ts';
 import type {
@@ -365,5 +368,216 @@ assert.equal(sohagPerms.loans.view, false);
 assert.equal(sohagPerms.accounts.view, false);
 assert.equal(sohagPerms.admin.view, false);
 console.log('✓ 5. RBAC isolation (Family Viewer sees grocery/reports only, blocked from personal/custodial/loans) verified');
+
+// 6. Negative-zero BDT guard & Exact Bengali Date+Time formatting
+assert.equal(formatBDT(-0, true), '৳০');
+assert.equal(formatBDT(-0, false), '৳0');
+assert.equal(
+  formatDateTimeBn('2026-11-29T15:20:00+06:00', true),
+  '২৯ নভেম্বর, ২০২৬ · দুপুর ৩:২০'
+);
+assert.equal(formatDateTimeBn('2026-11-29', true), '২৯ নভেম্বর, ২০২৬');
+console.log('✓ 6. Negative-zero guard & Dhaka Bengali date-time formatting verified');
+
+// 7. Carry-forward Grocery Due Consistency (when selected month has no settlement row yet)
+const octPurchase: GroceryPurchase = {
+  id: 'gp_oct',
+  ownerId: 'u1',
+  monthKey: '2026-10',
+  purchasedAt: '2026-10-20T09:15:00+06:00',
+  vendorName: 'Karwan Bazar',
+  accountId: 'acc_cash',
+  totalAmountPaisa: 500000, // 5,000 BDT
+  idempotencyKey: 'k_oct',
+  viewerEmails: [],
+  editorEmails: [],
+  items: [],
+};
+const octSettlement: GrocerySettlement = {
+  id: 'set_oct',
+  ownerId: 'u1',
+  monthKey: '2026-10',
+  totalGroceryPaisa: 500000,
+  previousUnpaidPaisa: 0,
+  paidPaisa: 300000, // 3,000 paid -> 2,000 unpaid carries forward
+  remainingDuePaisa: 200000,
+  status: 'PARTIALLY_PAID',
+  payments: [],
+  viewerEmails: [],
+  editorEmails: [],
+};
+const carryForward = computePreviousUnpaidGroceryPaisa(
+  [octPurchase, ...purchases],
+  [octSettlement],
+  '2026-11'
+);
+assert.equal(carryForward, 200000);
+const dashWithCarry = computeDashboardSummaries({
+  accounts,
+  personalTransactions: personalTx,
+  groceryPurchases: [octPurchase, ...purchases],
+  grocerySettlements: [octSettlement], // no 2026-11 settlement yet
+  directFunds,
+  custodialEntries,
+  cashExchanges: [],
+  contacts,
+  selectedMonthKey: '2026-11',
+});
+assert.equal(dashWithCarry.monthGroceryDuePaisa, novReport.totalSpentPaisa + 200000);
+console.log('✓ 7. Grocery carry-forward unpaid balance consistency verified');
+
+// 8. Opening Balance Update Invariant & Custodial Separation
+const oldOpening = accounts[1].openingBalancePaisa; // 100,000 BDT
+const newOpening = 12500000; // 125,000 BDT (+25,000 BDT)
+const delta = newOpening - oldOpening;
+const updatedBankAccount: FinancialAccount = {
+  ...accounts[1],
+  openingBalancePaisa: newOpening,
+  currentBalancePaisa: accounts[1].currentBalancePaisa + delta,
+};
+const recAfterOpeningUpdate = computeAccountReconciliation(updatedBankAccount, movements);
+assert.equal(recAfterOpeningUpdate.isReconciled, true);
+assert.equal(updatedBankAccount.currentBalancePaisa, 17500000);
+console.log('✓ 8. Opening balance delta shift preserves account reconciliation invariant');
+
+// 9. Month-End Grouped Breakdown (Kacha Bazar roll-up + Fruits + Medical + 6 Monthly Bills) & Daily Report
+const decPurchases: GroceryPurchase[] = [
+  {
+    id: 'gp_dec_1',
+    ownerId: 'u1',
+    monthKey: '2026-12',
+    purchasedAt: '2026-12-02T09:00:00+06:00',
+    vendorName: 'Karwan Bazar',
+    accountId: 'acc_cash',
+    totalAmountPaisa: 120000 + 35000 + 45000,
+    idempotencyKey: 'dec1',
+    viewerEmails: [],
+    editorEmails: [],
+    items: [
+      {
+        productId: 'prod_beef',
+        productName: 'Beef',
+        productNameBn: 'গরুর মাংস',
+        category: 'Fish and Meat',
+        quantity: 1.5,
+        unit: 'KG',
+        unitPricePaisa: 80000,
+        lineTotalPaisa: 120000,
+      },
+      {
+        productId: 'prod_fruit_apple',
+        productName: 'Apple',
+        productNameBn: 'আপেল',
+        category: 'Fruits',
+        quantity: 1,
+        unit: 'KG',
+        unitPricePaisa: 35000,
+        lineTotalPaisa: 35000,
+      },
+      {
+        productId: 'prod_med_medicine',
+        productName: 'Medicine & Pharmacy',
+        productNameBn: 'ওষুধ ও ফার্মেসি',
+        category: 'Medical Expenses',
+        quantity: 1,
+        unit: 'Pack',
+        unitPricePaisa: 45000,
+        lineTotalPaisa: 45000,
+      },
+    ],
+  },
+  {
+    id: 'gp_dec_2',
+    ownerId: 'u1',
+    monthKey: '2026-12',
+    purchasedAt: '2026-12-05T19:00:00+06:00',
+    vendorName: 'মাসিক বিল পরিশোধ',
+    accountId: 'acc_bank',
+    totalAmountPaisa: 108000 + 250000 + 100000 + 150000 + 300000 + 180000,
+    idempotencyKey: 'dec2',
+    viewerEmails: [],
+    editorEmails: [],
+    items: [
+      {
+        productId: 'u1_prod_bill_gas',
+        productName: 'Gas Bill',
+        productNameBn: 'গ্যাস বিল',
+        category: 'Monthly Bills',
+        quantity: 1,
+        unit: 'Month',
+        unitPricePaisa: 108000,
+        lineTotalPaisa: 108000,
+      },
+      {
+        productId: 'u1_prod_bill_electricity',
+        productName: 'Electricity Bill',
+        productNameBn: 'বিদ্যুৎ বিল',
+        category: 'Monthly Bills',
+        quantity: 1,
+        unit: 'Month',
+        unitPricePaisa: 250000,
+        lineTotalPaisa: 250000,
+      },
+      {
+        productId: 'u1_prod_bill_internet',
+        productName: 'Internet Bill',
+        productNameBn: 'ইন্টারনেট বিল',
+        category: 'Monthly Bills',
+        quantity: 1,
+        unit: 'Month',
+        unitPricePaisa: 100000,
+        lineTotalPaisa: 100000,
+      },
+      {
+        productId: 'u1_prod_bill_rahim',
+        productName: 'Rahim Bill',
+        productNameBn: 'রাহিমের বিল',
+        category: 'Monthly Bills',
+        quantity: 1,
+        unit: 'Month',
+        unitPricePaisa: 150000,
+        lineTotalPaisa: 150000,
+      },
+      {
+        productId: 'u1_prod_bill_maid',
+        productName: 'Maid Bill',
+        productNameBn: 'কাজের মহিলার বিল',
+        category: 'Monthly Bills',
+        quantity: 1,
+        unit: 'Month',
+        unitPricePaisa: 300000,
+        lineTotalPaisa: 300000,
+      },
+      {
+        productId: 'u1_prod_bill_milk',
+        productName: 'Milk Bill',
+        productNameBn: 'দুধ বিল',
+        category: 'Monthly Bills',
+        quantity: 1,
+        unit: 'Month',
+        unitPricePaisa: 180000,
+        lineTotalPaisa: 180000,
+      },
+    ],
+  },
+];
+
+const decReport = computeMonthlyGroceryReport(decPurchases, '2026-12');
+assert.equal(decReport.groupedBreakdown.kachaBazarTotalPaisa, 120000);
+assert.equal(decReport.groupedBreakdown.fruitsTotalPaisa, 35000);
+assert.equal(decReport.groupedBreakdown.medicalTotalPaisa, 45000);
+assert.equal(decReport.groupedBreakdown.monthlyBillsTotalPaisa, 1088000);
+assert.equal(decReport.groupedBreakdown.monthlyBillGroups.find((g) => g.key === 'gas')?.totalSpentPaisa, 108000);
+assert.equal(decReport.groupedBreakdown.monthlyBillGroups.find((g) => g.key === 'electricity')?.totalSpentPaisa, 250000);
+assert.equal(decReport.groupedBreakdown.monthlyBillGroups.find((g) => g.key === 'internet')?.totalSpentPaisa, 100000);
+assert.equal(decReport.groupedBreakdown.monthlyBillGroups.find((g) => g.key === 'rahim')?.totalSpentPaisa, 150000);
+assert.equal(decReport.groupedBreakdown.monthlyBillGroups.find((g) => g.key === 'maid')?.totalSpentPaisa, 300000);
+assert.equal(decReport.groupedBreakdown.monthlyBillGroups.find((g) => g.key === 'milk')?.totalSpentPaisa, 180000);
+
+const decDayReport = computeDailyGroceryReport(decPurchases, '2026-12-02');
+assert.equal(decDayReport.purchaseCount, 1);
+assert.equal(decDayReport.totalSpentPaisa, 200000);
+assert.equal(decDayReport.products.length, 3);
+console.log('✓ 9. Month-end grouped breakdown (Kacha Bazar + Fruits + Medical + 6 Monthly Bills) & Daily report verified');
 
 console.log('\nALL ACCEPTANCE & FINANCIAL INTEGRITY TESTS PASSED!');

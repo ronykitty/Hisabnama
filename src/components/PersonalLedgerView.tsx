@@ -6,7 +6,7 @@ import {
   bdtToPaisa,
   computeIncomeVsExpenseSummary,
   formatBDT,
-  formatDateBn,
+  formatDateTimeBn,
   getDhakaNowIso,
 } from '../lib/money.ts';
 import {
@@ -585,7 +585,7 @@ export function PersonalLedgerView() {
               <table className="w-full text-left border-collapse">
                 <thead>
                   <tr className="border-b border-stone-200 dark:border-[#1E3A32] text-xs text-stone-500 dark:text-stone-400">
-                    <th className="py-2.5 px-2 font-medium">তারিখ</th>
+                    <th className="py-2.5 px-2 font-medium">তারিখ ও সময়</th>
                     <th className="py-2.5 px-2 font-medium">খাত ও বিবরণ</th>
                     <th className="py-2.5 px-2 font-medium">অ্যাকাউন্ট</th>
                     <th className="py-2.5 px-2 font-medium text-right">পরিমাণ</th>
@@ -599,7 +599,7 @@ export function PersonalLedgerView() {
                     return (
                       <tr key={tx.id} className="hover:bg-stone-50/70 dark:hover:bg-[#142922]">
                         <td className="py-3 px-2 text-xs text-stone-500 dark:text-stone-400 whitespace-nowrap">
-                          {formatDateBn(tx.occurredAt)}
+                          {formatDateTimeBn(tx.occurredAt, useBengaliDigits)}
                         </td>
                         <td className="py-3 px-2">
                           <div className="flex items-center gap-2">
@@ -687,7 +687,7 @@ export function PersonalLedgerView() {
         }
         details={
           confirmAction
-            ? `${formatDateBn(confirmAction.tx.occurredAt)} · ${confirmAction.tx.categoryName} · ${formatBDT(
+            ? `${formatDateTimeBn(confirmAction.tx.occurredAt, useBengaliDigits)} · ${confirmAction.tx.categoryName} · ${formatBDT(
                 confirmAction.tx.amountPaisa,
                 useBengaliDigits
               )} (${getAccountName(confirmAction.tx.accountId)})`

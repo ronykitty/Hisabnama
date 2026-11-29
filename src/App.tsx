@@ -2,6 +2,7 @@ import { useState } from 'react';
 import {
   ArrowLeftRight,
   BarChart3,
+  BookMarked,
   BookOpen,
   Compass,
   FileBarChart2,
@@ -31,6 +32,7 @@ import { SohagLedgersView } from './components/SohagLedgersView.tsx';
 import { AccountsExchangeView } from './components/AccountsExchangeView.tsx';
 import { LoansSpecialView } from './components/LoansSpecialView.tsx';
 import { ReportsAdminView } from './components/ReportsAdminView.tsx';
+import { GuideView } from './components/GuideView.tsx';
 import type { ModuleKey } from './types/accounting.ts';
 
 type NavId =
@@ -44,7 +46,8 @@ type NavId =
   | 'loans'
   | 'special'
   | 'reports'
-  | 'admin';
+  | 'admin'
+  | 'guide';
 
 function HisabShell() {
   const {
@@ -89,10 +92,12 @@ function HisabShell() {
     { id: 'loans', label: 'পাওনা, দেনা ও ঋণ', icon: HandCoins, mod: 'loans' },
     { id: 'special', label: 'বিশেষ পারিবারিক খরচ', icon: Sparkles, mod: 'special_expenses' },
     { id: 'reports', label: 'রিপোর্ট ও এক্সপোর্ট', icon: FileBarChart2, mod: 'reports' },
-    { id: 'admin', label: 'ব্যবহারকারী ও অনুমতি', icon: ShieldCheck, mod: 'admin' },
+    { id: 'admin', label: 'সেটিংস ও অনুমতি', icon: ShieldCheck, mod: 'admin' },
+    { id: 'guide', label: 'নির্দেশিকা (ReadMe)', icon: BookMarked, mod: 'dashboard' },
   ];
 
   const visibleNav = navItems.filter((item) => {
+    if (item.id === 'guide') return true;
     if (item.id === 'sohag') return canView('direct_funds') || canView('custodial');
     if (item.id === 'admin') return profile.role === 'super_admin';
     return canView(item.mod);
@@ -297,6 +302,7 @@ function HisabShell() {
           {activeNav === 'special' && <LoansSpecialView initialTab="special" />}
           {activeNav === 'reports' && <ReportsAdminView initialTab="reports" />}
           {activeNav === 'admin' && <ReportsAdminView initialTab="admin" />}
+          {activeNav === 'guide' && <GuideView onNavigate={handleSelectNav} />}
         </main>
       </div>
 

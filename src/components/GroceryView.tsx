@@ -16,10 +16,13 @@ import {
 import { useHisab } from '../context/HisabContext.tsx';
 import {
   bdtToPaisa,
+  computeDailyGroceryReport,
   computeLineTotalPaisa,
   computeMonthlyGroceryReport,
+  computePreviousUnpaidGroceryPaisa,
   formatBDT,
   formatDateBn,
+  formatDateTimeBn,
   formatMonthLabelBn,
   getDhakaNowIso,
   getPreviousMonthKey,
@@ -34,8 +37,20 @@ import {
   recordGrocerySettlementPayment,
   toggleGroceryProductStatus,
 } from '../lib/ledgerService.ts';
-import { exportGrocerySettlementPdf, exportToCSV, exportToExcel } from '../lib/exporters.ts';
-import { GROCERY_CATEGORIES, GROCERY_CATEGORY_BN, GROCERY_UNITS } from '../lib/seedData.ts';
+import {
+  exportDailyGroceryPdf,
+  exportGrocerySettlementPdf,
+  exportMonthDayWiseGroceryPdf,
+  exportToCSV,
+  exportToExcel,
+} from '../lib/exporters.ts';
+import {
+  GROCERY_CATEGORIES,
+  GROCERY_CATEGORY_BN,
+  GROCERY_UNITS,
+  MONTHLY_BILL_PRODUCT_IDS,
+} from '../lib/seedData.ts';
+import { BrandMark } from './BrandMark.tsx';
 import { ConfirmActionModal } from './ConfirmActionModal.tsx';
 import type { GroceryPaymentSplit, GroceryPurchase } from '../types/accounting.ts';
 
@@ -44,6 +59,9 @@ interface PurchaseLineDraft {
   quantity: string;
   unit: string;
   unitPrice: string;
+  isCustomDraft?: boolean;
+  customNameBn?: string;
+  customCategory?: string;
 }
 
 interface PaymentSplitDraft {
@@ -98,6 +116,14 @@ export function GroceryView() {
   const [receiptName, setReceiptName] = useState('');
   const [notes, setNotes] = useState('');
 
+  // Quick Inline Custom Product (Auto-saves to catalog)
+  const [showQuickCustom, setShowQuickCustom] = useState(false);
+  const [quickCustomNameBn, setQuickCustomNameBn] = useState('');
+  const [quickCustomCat, setQuickCustomCat] = useState(GROCERY_CATEGORIES[2]); // Vegetables default
+  const [quickCustomUnit, setQuickCustomUnit] = useState('KG');
+  const [quickCustomPrice, setQuickCustomPrice] = useState('');
+  const [quickCustomSaving, setQuickCustomSaving] = useState(false);
+
   // Single vs Split Payment
   const [paymentMode, setPaymentMode] = useState<'single' | 'split'>('single');
   const [accountId, setAccountId] = useState('');
@@ -115,7 +141,7 @@ export function GroceryView() {
   const [payRef, setPayRef] = useState('');
   const [payNotes, setPayNotes] = useState('');
 
-  // Custom Product Form
+  // Custom Product Form (Catalog tab)
   const [prodNameBn, setProdNameBn] = useState('');
   const [prodName, setProdName] = useState('');
   const [prodCat, setProdCat] = useState(GROCERY_CATEGORIES[0]);
@@ -200,23 +226,15 @@ export function GroceryView() {
     [grocerySettlements, selectedMonthKey]
   );
 
-  const computedPrevUnpaidPaisa = useMemo(() => {
-    if (settlement) return settlement.previousUnpaidPaisa;
-    let unpaid = 0;
-    const months = new Set(
-      groceryPurchases
-        .filter((p) => p.monthKey < selectedMonthKey)
-        .map((p) => p.monthKey)
-    );
-    for (const mk of months) {
-      const bought = groceryPurchases
-        .filter((p) => p.monthKey === mk)
-        .reduce((s, p) => s + p.totalAmountPaisa, 0);
-      const paid = grocerySettlements.find((s) => s.monthKey === mk)?.paidPaisa ?? 0;
-      unpaid += Math.max(0, bought - paid);
-    }
-    return unpaid;
-  }, [settlement, groceryPurchases, grocerySettlements, selectedMonthKey]);
+  const computedPrevUnpaidPaisa = useMemo(
+    () =>
+      computePreviousUnpaidGroceryPaisa(
+        groceryPurchases,
+        grocerySettlements,
+        selectedMonthKey
+      ),
+    [groceryPurchases, grocerySettlements, selectedMonthKey]
+  );
 
   const paidPaisa = settlement?.paidPaisa ?? 0;
   const totalPayablePaisa = report.totalSpentPaisa + computedPrevUnpaidPaisa;
@@ -301,26 +319,145 @@ export function GroceryView() {
     );
   };
 
+  const handleQuickCreateAndPickCustom = async () => {
+    if (!actor || !canAdd('grocery')) return;
+    const cleanName = quickCustomNameBn.trim();
+    if (!cleanName) {
+      setError('কাস্টম পণ্যের নাম লিখুন।');
+      return;
+    }
+    setError('');
+    setQuickCustomSaving(true);
+    try {
+      const existing = activeProducts.find(
+        (p) =>
+          p.nameBn.trim().toLowerCase() === cleanName.toLowerCase() ||
+          p.name.trim().toLowerCase() === cleanName.toLowerCase()
+      );
+      let targetId = existing?.id;
+      let resolvedCat = existing?.parentCategory ?? quickCustomCat;
+      if (!targetId) {
+        targetId = await createGroceryProduct(actor, {
+          name: cleanName,
+          nameBn: cleanName,
+          parentCategory: quickCustomCat,
+          defaultUnit: quickCustomUnit || 'KG',
+          defaultUnitPricePaisa: bdtToPaisa(quickCustomPrice || 0),
+        });
+      }
+      setLines((prev) => {
+        if (prev.some((l) => l.productId === targetId)) return prev;
+        return [
+          ...prev,
+          {
+            productId: targetId!,
+            quantity: '1',
+            unit: existing?.defaultUnit || quickCustomUnit || 'KG',
+            unitPrice:
+              quickCustomPrice ||
+              (existing?.defaultUnitPricePaisa ? String(existing.defaultUnitPricePaisa / 100) : ''),
+            customNameBn: cleanName,
+            customCategory: resolvedCat,
+          },
+        ];
+      });
+      setQuickCustomNameBn('');
+      setQuickCustomPrice('');
+      setPickerSearch('');
+      setShowQuickCustom(false);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'কাস্টম পণ্য সংরক্ষণ ব্যর্থ হয়েছে।');
+    } finally {
+      setQuickCustomSaving(false);
+    }
+  };
+
+  const handleSelectMonthlyBillsPack = () => {
+    setPickerCategory('Monthly Bills');
+    setLines((prev) => {
+      const existingIds = new Set(prev.map((l) => l.productId));
+      const toAdd: PurchaseLineDraft[] = [];
+      for (const billSuffix of MONTHLY_BILL_PRODUCT_IDS) {
+        const matched = activeProducts.find(
+          (p) => p.id.endsWith(billSuffix) || p.id === billSuffix
+        );
+        if (matched && !existingIds.has(matched.id)) {
+          toAdd.push({
+            productId: matched.id,
+            quantity: '1',
+            unit: matched.defaultUnit || 'Month',
+            unitPrice:
+              matched.defaultUnitPricePaisa && matched.defaultUnitPricePaisa > 0
+                ? String(matched.defaultUnitPricePaisa / 100)
+                : '',
+          });
+        }
+      }
+      return [...prev, ...toAdd];
+    });
+  };
+
   const handleSavePurchase = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!actor || !canAdd('grocery')) return;
     setError('');
     setSubmitting(true);
     try {
-      const validItems = lines
-        .filter((l) => l.productId && Number(l.quantity) > 0 && bdtToPaisa(l.unitPrice) > 0)
-        .map((l) => {
-          const prod = activeProducts.find((p) => p.id === l.productId)!;
-          return {
-            productId: prod.id,
-            productName: prod.name,
-            productNameBn: prod.nameBn,
-            category: prod.parentCategory,
-            quantity: Number(l.quantity),
-            unit: l.unit.trim(),
-            unitPricePaisa: bdtToPaisa(l.unitPrice),
-          };
+      const validItems: {
+        productId: string;
+        productName: string;
+        productNameBn: string;
+        category: string;
+        quantity: number;
+        unit: string;
+        unitPricePaisa: number;
+      }[] = [];
+
+      for (const l of lines) {
+        const qty = Number(l.quantity);
+        const unitPricePaisa = bdtToPaisa(l.unitPrice);
+        if (qty <= 0 || unitPricePaisa <= 0) continue;
+
+        if (l.isCustomDraft && l.customNameBn?.trim()) {
+          const cleanName = l.customNameBn.trim();
+          const cat = l.customCategory || 'Other Household Items';
+          const existing = activeProducts.find(
+            (p) => p.nameBn.trim().toLowerCase() === cleanName.toLowerCase()
+          );
+          const pid =
+            existing?.id ??
+            (await createGroceryProduct(actor, {
+              name: cleanName,
+              nameBn: cleanName,
+              parentCategory: cat,
+              defaultUnit: l.unit.trim() || 'Piece',
+              defaultUnitPricePaisa: unitPricePaisa,
+            }));
+          validItems.push({
+            productId: pid,
+            productName: existing?.name ?? cleanName,
+            productNameBn: existing?.nameBn ?? cleanName,
+            category: existing?.parentCategory ?? cat,
+            quantity: qty,
+            unit: l.unit.trim() || 'Piece',
+            unitPricePaisa,
+          });
+          continue;
+        }
+
+        if (!l.productId) continue;
+        const prod = activeProducts.find((p) => p.id === l.productId);
+        validItems.push({
+          productId: l.productId,
+          productName: prod?.name ?? l.customNameBn ?? 'Custom Item',
+          productNameBn: prod?.nameBn ?? l.customNameBn ?? 'কাস্টম পণ্য',
+          category: prod?.parentCategory ?? l.customCategory ?? 'Other Household Items',
+          quantity: qty,
+          unit: l.unit.trim() || 'Piece',
+          unitPricePaisa,
         });
+      }
+
       if (validItems.length === 0) {
         throw new Error('উপরের তালিকা থেকে পণ্য নির্বাচন করে সঠিক পরিমাণ ও একক মূল্য দিন।');
       }
@@ -647,28 +784,117 @@ export function GroceryView() {
             </div>
           </div>
 
-          {/* STEP 1: MULTI-SELECT PRODUCT PICKER */}
+          {/* STEP 1: MULTI-SELECT PRODUCT PICKER + AUTO-SAVE CUSTOM PRODUCT */}
           <div className="space-y-3 p-3.5 sm:p-4 rounded-2xl bg-stone-50 dark:bg-[#0B1411] border border-stone-200/80 dark:border-[#1E3A32]">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
               <div>
                 <h3 className="text-sm font-bold text-[#10211C] dark:text-[#EEF2EF]">
-                  ১. একসাথে একাধিক পণ্য বাছাই করুন ({toBengaliDigits(selectedProductIds.size)}টি নির্বাচিত)
+                  ১. একসাথে একাধিক পণ্য বাছাই করুন ({toBengaliDigits(lines.length)}টি নির্বাচিত)
                 </h3>
                 <p className="text-xs text-stone-500">
-                  যে পণ্যগুলো কিনেছেন সেগুলোতে ট্যাপ/ক্লিক করুন — নিচে পরিমাণ ও দর লেখার সারি তৈরি হবে
+                  টিক দিয়ে রেট ও তারিখ দিন · তালিকার বাইরের কাস্টম পণ্য যোগ করলে স্বয়ংক্রিয় সেভ হয়ে থাকবে
                 </p>
               </div>
-              <div className="relative w-full sm:w-64">
-                <Search className="w-3.5 h-3.5 text-stone-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                <input
-                  type="text"
-                  value={pickerSearch}
-                  onChange={(e) => setPickerSearch(e.target.value)}
-                  placeholder="পণ্য খুঁজুন (যেমন: ডিম, চাল, মাছ)"
-                  className="w-full pl-8 pr-3 py-1.5 rounded-lg border border-stone-200 dark:border-[#1E3A32] bg-white dark:bg-[#10211C] text-xs"
-                />
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative w-full sm:w-56">
+                  <Search className="w-3.5 h-3.5 text-stone-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={pickerSearch}
+                    onChange={(e) => setPickerSearch(e.target.value)}
+                    placeholder="পণ্য খুঁজুন (যেমন: ডিম, চাল, মাছ)"
+                    className="w-full pl-8 pr-3 py-1.5 rounded-lg border border-stone-200 dark:border-[#1E3A32] bg-white dark:bg-[#10211C] text-xs"
+                  />
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (!showQuickCustom && pickerSearch.trim()) {
+                      setQuickCustomNameBn(pickerSearch.trim());
+                    }
+                    if (!showQuickCustom && pickerCategory !== 'ALL') {
+                      setQuickCustomCat(pickerCategory);
+                    }
+                    setShowQuickCustom((v) => !v);
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white dark:bg-[#10211C] border border-[#0B5D4B]/40 text-[#0B5D4B] dark:text-emerald-400 text-xs font-semibold whitespace-nowrap"
+                >
+                  <Plus className="w-3.5 h-3.5" /> কাস্টম পণ্য (অটো-সেভ)
+                </button>
+                <button
+                  type="button"
+                  onClick={handleSelectMonthlyBillsPack}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-300/70 dark:border-amber-800 text-amber-800 dark:text-[#F2A93B] text-xs font-semibold whitespace-nowrap"
+                >
+                  মাসিক বিলসমূহ (৬টি)
+                </button>
               </div>
             </div>
+
+            {showQuickCustom && (
+              <div className="p-3 rounded-xl bg-white dark:bg-[#10211C] border border-[#0B5D4B]/30 space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-bold text-[#0B5D4B] dark:text-emerald-400">
+                    নতুন কাস্টম পণ্য / বিল যোগ করুন (একবার যোগ করলে ভবিষ্যতের জন্য অটো সেভ হবে)
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setShowQuickCustom(false)}
+                    className="text-[11px] text-stone-400 hover:text-stone-600"
+                  >
+                    বন্ধ করুন
+                  </button>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                  <input
+                    type="text"
+                    value={quickCustomNameBn}
+                    onChange={(e) => setQuickCustomNameBn(e.target.value)}
+                    placeholder="পণ্যের নাম (যেমন: কাঁচা পেঁপে / গিফট)"
+                    className="sm:col-span-4 px-2.5 py-1.5 rounded-lg border border-stone-200 dark:border-[#1E3A32] bg-stone-50 dark:bg-[#0B1411] text-xs"
+                  />
+                  <select
+                    value={quickCustomCat}
+                    onChange={(e) => setQuickCustomCat(e.target.value)}
+                    className="sm:col-span-3 px-2.5 py-1.5 rounded-lg border border-stone-200 dark:border-[#1E3A32] bg-stone-50 dark:bg-[#0B1411] text-xs"
+                  >
+                    {GROCERY_CATEGORIES.map((c) => (
+                      <option key={c} value={c}>
+                        {GROCERY_CATEGORY_BN[c] ?? c}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    value={quickCustomUnit}
+                    onChange={(e) => setQuickCustomUnit(e.target.value)}
+                    className="sm:col-span-2 px-2.5 py-1.5 rounded-lg border border-stone-200 dark:border-[#1E3A32] bg-stone-50 dark:bg-[#0B1411] text-xs"
+                  >
+                    {GROCERY_UNITS.map((u) => (
+                      <option key={u} value={u}>
+                        {u}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    value={quickCustomPrice}
+                    onChange={(e) => setQuickCustomPrice(e.target.value)}
+                    placeholder="দর ৳ (ঐচ্ছিক)"
+                    className="sm:col-span-2 px-2.5 py-1.5 rounded-lg border border-stone-200 dark:border-[#1E3A32] bg-stone-50 dark:bg-[#0B1411] text-xs font-numeric"
+                  />
+                  <button
+                    type="button"
+                    disabled={quickCustomSaving}
+                    onClick={() => void handleQuickCreateAndPickCustom()}
+                    className="sm:col-span-1 px-2.5 py-1.5 rounded-lg bg-[#0B5D4B] text-white text-xs font-semibold whitespace-nowrap disabled:opacity-50"
+                  >
+                    {quickCustomSaving ? '...' : 'যোগ'}
+                  </button>
+                </div>
+              </div>
+            )}
 
             {/* Category filter strip */}
             <div className="flex items-center gap-1.5 overflow-x-auto pb-1 no-scrollbar">
@@ -700,46 +926,65 @@ export function GroceryView() {
             </div>
 
             {/* Multi-select product grid */}
-            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-2 max-h-56 overflow-y-auto pr-1">
-              {filteredPickerProducts.map((prod) => {
-                const picked = selectedProductIds.has(prod.id);
-                return (
-                  <button
-                    key={prod.id}
-                    type="button"
-                    onClick={() => toggleProductSelection(prod.id)}
-                    className={`flex items-center justify-between gap-1.5 text-left px-2.5 py-2 rounded-xl border text-xs transition-colors ${
-                      picked
-                        ? 'bg-[#0B5D4B] text-white border-[#0B5D4B]'
-                        : 'bg-white dark:bg-[#10211C] border-stone-200 dark:border-[#1E3A32] hover:border-[#0B5D4B]/60'
-                    }`}
-                  >
-                    <div className="min-w-0">
-                      <div className="font-semibold truncate">{prod.nameBn}</div>
-                      <div
-                        className={`text-[10px] truncate ${
-                          picked ? 'text-emerald-100' : 'text-stone-400'
-                        }`}
-                      >
-                        {prod.defaultUnit}
-                        {prod.defaultUnitPricePaisa
-                          ? ` · ${formatBDT(prod.defaultUnitPricePaisa, useBengaliDigits)}`
-                          : ''}
-                      </div>
-                    </div>
-                    <span
-                      className={`w-4 h-4 rounded flex items-center justify-center shrink-0 border ${
+            {filteredPickerProducts.length === 0 && pickerSearch.trim() ? (
+              <div className="py-5 text-center space-y-2 bg-white dark:bg-[#10211C] rounded-xl border border-dashed border-stone-300 dark:border-[#1E3A32]">
+                <p className="text-xs text-stone-500">
+                  “{pickerSearch.trim()}” পণ্যটি তালিকায় পাওয়া যায়নি।
+                </p>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setQuickCustomNameBn(pickerSearch.trim());
+                    setQuickCustomCat(pickerCategory !== 'ALL' ? pickerCategory : 'Vegetables');
+                    setShowQuickCustom(true);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#0B5D4B] text-white text-xs font-semibold"
+                >
+                  <Plus className="w-3.5 h-3.5" /> “{pickerSearch.trim()}” কাস্টম পণ্য হিসেবে যোগ ও অটো-সেভ করুন
+                </button>
+              </div>
+            ) : (
+              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-2 max-h-56 overflow-y-auto pr-1">
+                {filteredPickerProducts.map((prod) => {
+                  const picked = selectedProductIds.has(prod.id);
+                  return (
+                    <button
+                      key={prod.id}
+                      type="button"
+                      onClick={() => toggleProductSelection(prod.id)}
+                      className={`flex items-center justify-between gap-1.5 text-left px-2.5 py-2 rounded-xl border text-xs transition-colors ${
                         picked
-                          ? 'bg-white text-[#0B5D4B] border-white'
-                          : 'border-stone-300 dark:border-stone-600'
+                          ? 'bg-[#0B5D4B] text-white border-[#0B5D4B]'
+                          : 'bg-white dark:bg-[#10211C] border-stone-200 dark:border-[#1E3A32] hover:border-[#0B5D4B]/60'
                       }`}
                     >
-                      {picked && <Check className="w-3 h-3 stroke-[3]" />}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
+                      <div className="min-w-0">
+                        <div className="font-semibold truncate">{prod.nameBn}</div>
+                        <div
+                          className={`text-[10px] truncate ${
+                            picked ? 'text-emerald-100' : 'text-stone-400'
+                          }`}
+                        >
+                          {prod.defaultUnit}
+                          {prod.defaultUnitPricePaisa
+                            ? ` · ${formatBDT(prod.defaultUnitPricePaisa, useBengaliDigits)}`
+                            : ''}
+                        </div>
+                      </div>
+                      <span
+                        className={`w-4 h-4 rounded flex items-center justify-center shrink-0 border ${
+                          picked
+                            ? 'bg-white text-[#0B5D4B] border-white'
+                            : 'border-stone-300 dark:border-stone-600'
+                        }`}
+                      >
+                        {picked && <Check className="w-3 h-3 stroke-[3]" />}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
           </div>
 
           {/* STEP 2: SELECTED LINES QUANTITY & PRICE */}
@@ -748,7 +993,7 @@ export function GroceryView() {
               <span className="text-sm font-bold">
                 ২. নির্বাচিত পণ্যের পরিমাণ ও মূল্য ({toBengaliDigits(lines.length)}টি)
               </span>
-              <div className="flex items-center gap-3">
+              <div className="flex flex-wrap items-center gap-3">
                 {lines.length > 0 && (
                   <button
                     type="button"
@@ -763,19 +1008,39 @@ export function GroceryView() {
                   onClick={() =>
                     setLines((prev) => [
                       ...prev,
+                      {
+                        productId: '',
+                        quantity: '1',
+                        unit: 'KG',
+                        unitPrice: '',
+                        isCustomDraft: true,
+                        customNameBn: '',
+                        customCategory: pickerCategory !== 'ALL' ? pickerCategory : 'Vegetables',
+                      },
+                    ])
+                  }
+                  className="inline-flex items-center gap-1 text-xs font-semibold text-amber-700 dark:text-[#F2A93B]"
+                >
+                  <Plus className="w-4 h-4" /> কাস্টম সারি (অটো-সেভ)
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setLines((prev) => [
+                      ...prev,
                       { productId: '', quantity: '1', unit: 'KG', unitPrice: '' },
                     ])
                   }
                   className="inline-flex items-center gap-1 text-xs font-semibold text-[#0B5D4B] dark:text-emerald-400"
                 >
-                  <Plus className="w-4 h-4" /> ম্যানুয়াল সারি যোগ
+                  <Plus className="w-4 h-4" /> তালিকা থেকে সারি যোগ
                 </button>
               </div>
             </div>
 
             {lines.length === 0 ? (
               <div className="py-8 text-center rounded-xl border border-dashed border-stone-300 dark:border-[#1E3A32] text-xs text-stone-500">
-                উপরের গ্রিড থেকে এক বা একাধিক পণ্যে ক্লিক করুন, অথবা "+ ম্যানুয়াল সারি যোগ" চাপুন।
+                উপরের গ্রিড থেকে এক বা একাধিক পণ্যে ক্লিক করুন, অথবা “+ কাস্টম সারি (অটো-সেভ)” চাপুন।
               </div>
             ) : (
               <div className="space-y-2">
@@ -789,19 +1054,51 @@ export function GroceryView() {
                       key={idx}
                       className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center p-2.5 rounded-xl bg-stone-50 dark:bg-[#0B1411] border border-stone-200/70 dark:border-[#1E3A32]"
                     >
-                      <select
-                        value={line.productId}
-                        onChange={(e) => handleProductPick(idx, e.target.value)}
-                        required
-                        className="sm:col-span-4 px-2.5 py-2 rounded-lg border border-stone-200 dark:border-[#1E3A32] bg-white dark:bg-[#10211C] text-xs font-medium"
-                      >
-                        <option value="">পণ্য বাছাই করুন...</option>
-                        {activeProducts.map((p) => (
-                          <option key={p.id} value={p.id}>
-                            {p.nameBn} ({p.name})
-                          </option>
-                        ))}
-                      </select>
+                      {line.isCustomDraft ? (
+                        <div className="sm:col-span-4 grid grid-cols-2 gap-1.5">
+                          <input
+                            type="text"
+                            required
+                            value={line.customNameBn ?? ''}
+                            onChange={(e) =>
+                              setLines((prev) =>
+                                prev.map((l, i) => (i === idx ? { ...l, customNameBn: e.target.value } : l))
+                              )
+                            }
+                            placeholder="কাস্টম পণ্যের নাম *"
+                            className="px-2.5 py-2 rounded-lg border border-amber-300 dark:border-amber-800 bg-white dark:bg-[#10211C] text-xs font-medium"
+                          />
+                          <select
+                            value={line.customCategory ?? 'Vegetables'}
+                            onChange={(e) =>
+                              setLines((prev) =>
+                                prev.map((l, i) => (i === idx ? { ...l, customCategory: e.target.value } : l))
+                              )
+                            }
+                            className="px-2 py-2 rounded-lg border border-stone-200 dark:border-[#1E3A32] bg-white dark:bg-[#10211C] text-[11px]"
+                          >
+                            {GROCERY_CATEGORIES.map((c) => (
+                              <option key={c} value={c}>
+                                {GROCERY_CATEGORY_BN[c] ?? c}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      ) : (
+                        <select
+                          value={line.productId}
+                          onChange={(e) => handleProductPick(idx, e.target.value)}
+                          required
+                          className="sm:col-span-4 px-2.5 py-2 rounded-lg border border-stone-200 dark:border-[#1E3A32] bg-white dark:bg-[#10211C] text-xs font-medium"
+                        >
+                          <option value="">পণ্য বাছাই করুন...</option>
+                          {activeProducts.map((p) => (
+                            <option key={p.id} value={p.id}>
+                              {p.nameBn} ({p.name})
+                            </option>
+                          ))}
+                        </select>
+                      )}
                       <div className="grid grid-cols-3 sm:contents gap-2">
                         <input
                           type="number"
@@ -1111,15 +1408,28 @@ export function GroceryView() {
                   প্রতিদিনের মোট খরচ, পেমেন্ট মাধ্যম (ক্যাশ / বিকাশ / নগদ / বাংলা QR) এবং ভুল এন্ট্রি বাতিলের সুবিধা
                 </p>
               </div>
-              {canAdd('grocery') && (
-                <button
-                  type="button"
-                  onClick={() => setSubTab('entry')}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#0B5D4B] text-white text-xs font-semibold"
-                >
-                  <Plus className="w-3.5 h-3.5" /> নতুন বাজার যোগ করুন
-                </button>
-              )}
+              <div className="flex flex-wrap items-center gap-2">
+                {canExport('grocery') && monthPurchases.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void exportMonthDayWiseGroceryPdf(selectedMonthKey, groceryPurchases, accounts)
+                    }
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-stone-200 dark:border-[#1E3A32] text-xs font-semibold hover:bg-stone-50 dark:hover:bg-[#182E27]"
+                  >
+                    <FileDown className="w-3.5 h-3.5" /> দিন-ভিত্তিক সব PDF
+                  </button>
+                )}
+                {canAdd('grocery') && (
+                  <button
+                    type="button"
+                    onClick={() => setSubTab('entry')}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#0B5D4B] text-white text-xs font-semibold"
+                  >
+                    <Plus className="w-3.5 h-3.5" /> নতুন বাজার যোগ করুন
+                  </button>
+                )}
+              </div>
             </div>
 
             {dayGroupedPurchases.length === 0 ? (
@@ -1135,13 +1445,29 @@ export function GroceryView() {
                   >
                     <div className="px-4 py-2.5 bg-stone-50 dark:bg-[#0B1411] border-b border-stone-200 dark:border-[#1E3A32] flex flex-wrap items-center justify-between gap-2">
                       <div className="text-sm font-bold">
-                        {formatDateBn(dayGroup.dateKey)}{' '}
+                        {formatDateBn(dayGroup.dateKey, useBengaliDigits)}{' '}
                         <span className="text-xs font-normal text-stone-500">
                           ({toBengaliDigits(dayGroup.purchases.length)}টি বাজার)
                         </span>
                       </div>
-                      <div className="text-sm font-bold font-numeric text-[#0B5D4B] dark:text-emerald-400">
-                        দিনের মোট: {formatBDT(dayGroup.totalPaisa, useBengaliDigits)}
+                      <div className="flex items-center gap-3">
+                        {canExport('grocery') && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void exportDailyGroceryPdf(
+                                computeDailyGroceryReport(groceryPurchases, dayGroup.dateKey),
+                                accounts
+                              )
+                            }
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-stone-200 dark:border-[#1E3A32] bg-white dark:bg-[#10211C] text-[11px] font-semibold hover:border-[#0B5D4B]"
+                          >
+                            <FileDown className="w-3 h-3 text-[#0B5D4B] dark:text-emerald-400" /> দৈনিক PDF
+                          </button>
+                        )}
+                        <div className="text-sm font-bold font-numeric text-[#0B5D4B] dark:text-emerald-400">
+                          দিনের মোট: {formatBDT(dayGroup.totalPaisa, useBengaliDigits)}
+                        </div>
                       </div>
                     </div>
 
@@ -1160,7 +1486,12 @@ export function GroceryView() {
                           <div key={gp.id} className="p-4 space-y-2">
                             <div className="flex flex-wrap items-start justify-between gap-2">
                               <div>
-                                <div className="font-bold text-sm">{gp.vendorName}</div>
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span className="font-bold text-sm">{gp.vendorName}</span>
+                                  <span className="text-[11px] text-stone-500">
+                                    · {formatDateTimeBn(gp.purchasedAt, useBengaliDigits)}
+                                  </span>
+                                </div>
                                 <div className="flex flex-wrap items-center gap-1.5 mt-1">
                                   {splitsToShow.map((sp, i) => (
                                     <span
@@ -1213,6 +1544,66 @@ export function GroceryView() {
                 ))}
               </div>
             )}
+          </div>
+
+          {/* Month-end Grouped Breakdown (Kacha Bazar rolled up + Fruits + Medical + 6 Monthly Bills) */}
+          <div className="bg-white dark:bg-[#10211C] border border-stone-200 dark:border-[#1E3A32] rounded-2xl p-4 sm:p-6 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-base font-bold">
+                  মাস শেষে গ্রুপ-ভিত্তিক হিসাব ({formatMonthLabelBn(selectedMonthKey)})
+                </h2>
+                <p className="text-xs text-stone-500 dark:text-stone-400">
+                  দৈনিক কাঁচাবাজারগুলো মাস শেষে একত্রে যোগ হয়েছে এবং গ্যাস, বিদ্যুৎ, ইন্টারনেট, রাহিম, কাজের মহিলা ও দুধ বিল আলাদা গ্রুপে বিভক্ত
+                </p>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+              <div className="p-3.5 rounded-xl bg-stone-50 dark:bg-[#0B1411] border border-stone-200/70 dark:border-[#1E3A32]">
+                <div className="text-[11px] text-stone-500">কাঁচাবাজার ও দৈনিক বাজার (একত্রে)</div>
+                <div className="text-base sm:text-lg font-bold font-numeric text-[#0B5D4B] dark:text-emerald-400 mt-1">
+                  {formatBDT(report.groupedBreakdown.kachaBazarTotalPaisa, useBengaliDigits)}
+                </div>
+              </div>
+              <div className="p-3.5 rounded-xl bg-stone-50 dark:bg-[#0B1411] border border-stone-200/70 dark:border-[#1E3A32]">
+                <div className="text-[11px] text-stone-500">ফল কেনার খরচ</div>
+                <div className="text-base sm:text-lg font-bold font-numeric mt-1">
+                  {formatBDT(report.groupedBreakdown.fruitsTotalPaisa, useBengaliDigits)}
+                </div>
+              </div>
+              <div className="p-3.5 rounded-xl bg-stone-50 dark:bg-[#0B1411] border border-stone-200/70 dark:border-[#1E3A32]">
+                <div className="text-[11px] text-stone-500">মেডিক্যাল সংক্রান্ত খরচ</div>
+                <div className="text-base sm:text-lg font-bold font-numeric text-rose-700 dark:text-rose-400 mt-1">
+                  {formatBDT(report.groupedBreakdown.medicalTotalPaisa, useBengaliDigits)}
+                </div>
+              </div>
+              <div className="p-3.5 rounded-xl bg-stone-50 dark:bg-[#0B1411] border border-stone-200/70 dark:border-[#1E3A32]">
+                <div className="text-[11px] text-stone-500">মাসিক বিলসমূহ (মোট)</div>
+                <div className="text-base sm:text-lg font-bold font-numeric text-amber-700 dark:text-[#F2A93B] mt-1">
+                  {formatBDT(report.groupedBreakdown.monthlyBillsTotalPaisa, useBengaliDigits)}
+                </div>
+              </div>
+            </div>
+
+            <div className="pt-2 border-t border-stone-100 dark:border-[#1E3A32]">
+              <div className="text-xs font-bold text-stone-500 mb-2">
+                মাসিক বিলের আলাদা গ্রুপ বিভাজন
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
+                {report.groupedBreakdown.monthlyBillGroups.map((bg) => (
+                  <div
+                    key={bg.key}
+                    className="p-2.5 rounded-xl bg-stone-50 dark:bg-[#0B1411] border border-stone-200/60 dark:border-[#1E3A32]"
+                  >
+                    <div className="text-[11px] text-stone-500 truncate">{bg.labelBn}</div>
+                    <div className="text-sm font-bold font-numeric mt-0.5">
+                      {formatBDT(bg.totalSpentPaisa, useBengaliDigits)}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
           </div>
 
           {/* Product-wise Monthly Summary */}
@@ -1316,13 +1707,16 @@ export function GroceryView() {
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
           <div className="lg:col-span-7 bg-white dark:bg-[#10211C] border border-stone-200 dark:border-[#1E3A32] rounded-2xl p-6 space-y-5 relative">
             <div className="flex items-start justify-between gap-4 border-b border-stone-200 dark:border-[#1E3A32] pb-4">
-              <div>
-                <div className="text-xs font-semibold text-[#0B5D4B] dark:text-emerald-400">
-                  হিসাবনামা · মাসিক বাজার স্টেটমেন্ট
+              <div className="flex items-center gap-3">
+                <BrandMark size={40} />
+                <div>
+                  <div className="text-xs font-semibold text-[#0B5D4B] dark:text-emerald-400">
+                    হিসাবনামা · মাসিক বাজার স্টেটমেন্ট
+                  </div>
+                  <h2 className="text-xl font-bold mt-0.5">
+                    {formatMonthLabelBn(selectedMonthKey)} — সোহাগ ভাই প্রদেয় হিসাব
+                  </h2>
                 </div>
-                <h2 className="text-xl font-bold mt-0.5">
-                  {formatMonthLabelBn(selectedMonthKey)} — সোহাগ ভাই প্রদেয় হিসাব
-                </h2>
               </div>
 
               {settlementStatus === 'PAID' && (
@@ -1332,9 +1726,52 @@ export function GroceryView() {
               )}
             </div>
 
-            <div className="space-y-2.5 text-sm">
-              <div className="flex justify-between">
-                <span className="text-stone-600 dark:text-stone-300">চলতি মাসের মোট বাজার খরচ</span>
+            <div className="space-y-2 text-sm">
+              <div className="p-3 rounded-xl bg-stone-50 dark:bg-[#0B1411] border border-stone-200/70 dark:border-[#1E3A32] space-y-1.5 text-xs">
+                <div className="flex justify-between">
+                  <span className="text-stone-600 dark:text-stone-300">কাঁচাবাজার ও দৈনিক বাজার (একত্রে)</span>
+                  <span className="font-numeric font-semibold">
+                    {formatBDT(report.groupedBreakdown.kachaBazarTotalPaisa, useBengaliDigits)}
+                  </span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-stone-600 dark:text-stone-300">ফল কেনার খরচ</span>
+                  <span className="font-numeric font-semibold">
+                    {formatBDT(report.groupedBreakdown.fruitsTotalPaisa, useBengaliDigits)}
+                  </span>
+                </div>
+                {report.groupedBreakdown.medicalTotalPaisa > 0 && (
+                  <div className="flex justify-between">
+                    <span className="text-stone-600 dark:text-stone-300">মেডিক্যাল সংক্রান্ত খরচ</span>
+                    <span className="font-numeric font-semibold">
+                      {formatBDT(report.groupedBreakdown.medicalTotalPaisa, useBengaliDigits)}
+                    </span>
+                  </div>
+                )}
+                <div className="flex justify-between pt-1 border-t border-stone-200/70 dark:border-[#1E3A32]">
+                  <span className="text-stone-700 dark:text-stone-200 font-semibold">মাসিক বিলসমূহ (মোট)</span>
+                  <span className="font-numeric font-semibold">
+                    {formatBDT(report.groupedBreakdown.monthlyBillsTotalPaisa, useBengaliDigits)}
+                  </span>
+                </div>
+                {report.groupedBreakdown.monthlyBillGroups.some((b) => b.totalSpentPaisa > 0) && (
+                  <div className="pl-3 space-y-1 text-[11px] text-stone-500">
+                    {report.groupedBreakdown.monthlyBillGroups
+                      .filter((b) => b.totalSpentPaisa > 0)
+                      .map((bg) => (
+                        <div key={bg.key} className="flex justify-between">
+                          <span>· {bg.labelBn}</span>
+                          <span className="font-numeric">
+                            {formatBDT(bg.totalSpentPaisa, useBengaliDigits)}
+                          </span>
+                        </div>
+                      ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="flex justify-between pt-1">
+                <span className="text-stone-600 dark:text-stone-300">চলতি মাসের সর্বমোট বাজার ও বিল</span>
                 <span className="font-numeric font-semibold">
                   {formatBDT(report.totalSpentPaisa, useBengaliDigits)}
                 </span>
@@ -1394,7 +1831,7 @@ export function GroceryView() {
                     >
                       <div>
                         <div className="font-semibold">
-                          {formatDateBn(p.paidAt)} · {p.method}
+                          {formatDateTimeBn(p.paidAt, useBengaliDigits)} · {p.method}
                         </div>
                         <div className="text-stone-500">রেফারেন্স: {p.reference}</div>
                       </div>
@@ -1673,7 +2110,7 @@ export function GroceryView() {
         description="এই বাজার বিলটি মুছে ফেললে সংশ্লিষ্ট পেমেন্ট অ্যাকাউন্টের টাকা ফেরত যোগ হবে এবং মাসিক বাজার হিসাব ও নিষ্পত্তি বকেয়া স্বয়ংক্রিয়ভাবে হালনাগাদ হবে।"
         details={
           deleteTargetPurchase
-            ? `${formatDateBn(deleteTargetPurchase.purchasedAt)} · ${deleteTargetPurchase.vendorName} · মোট ${formatBDT(deleteTargetPurchase.totalAmountPaisa, useBengaliDigits)}`
+            ? `${formatDateTimeBn(deleteTargetPurchase.purchasedAt, useBengaliDigits)} · ${deleteTargetPurchase.vendorName} · মোট ${formatBDT(deleteTargetPurchase.totalAmountPaisa, useBengaliDigits)}`
             : undefined
         }
         busy={deleting}

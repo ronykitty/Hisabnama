@@ -3,10 +3,13 @@ import type {
   CashExchange,
   ContactLedger,
   CustodialEntry,
+  DailyGroceryReport,
   DirectFund,
   FinancialAccount,
   GroceryPurchase,
   GrocerySettlement,
+  MonthlyBillSubgroupSummary,
+  MonthlyGroceryGroupedBreakdown,
   MonthlyGroceryProductSummary,
   MonthlyGroceryReport,
   PersonalTransaction,
@@ -44,8 +47,9 @@ export function paisaToBdtNumber(paisa: number): number {
  */
 export function formatBDT(paisa: number, useBengaliDigits = true): string {
   const rounded = Math.round(paisa);
-  const isNegative = rounded < 0;
-  const absPaisa = Math.abs(rounded);
+  const normalized = rounded === 0 ? 0 : rounded;
+  const isNegative = normalized < 0;
+  const absPaisa = Math.abs(normalized);
   const whole = Math.floor(absPaisa / 100);
   const rem = absPaisa % 100;
 
@@ -128,13 +132,58 @@ export function formatMonthLabelBn(monthKey: string): string {
   return `${mLabel} ${toBengaliDigits(y)}`;
 }
 
-export function formatDateBn(isoOrDate: string): string {
+export function formatDateBn(isoOrDate: string, useBengaliDigits = true): string {
   if (!isoOrDate) return '—';
   const datePart = isoOrDate.slice(0, 10);
   const [y, m, d] = datePart.split('-');
   if (!y || !m || !d) return isoOrDate;
   const mName = BN_MONTHS[Number(m) - 1] ?? m;
-  return `${toBengaliDigits(Number(d))} ${mName}, ${toBengaliDigits(y)}`;
+  const out = `${Number(d)} ${mName}, ${y}`;
+  return useBengaliDigits ? toBengaliDigits(out) : out;
+}
+
+function getBengaliPeriodLabel(hour24: number): string {
+  if (hour24 >= 4 && hour24 < 6) return 'ভোর';
+  if (hour24 >= 6 && hour24 < 12) return 'সকাল';
+  if (hour24 >= 12 && hour24 < 16) return 'দুপুর';
+  if (hour24 >= 16 && hour24 < 18) return 'বিকাল';
+  if (hour24 >= 18 && hour24 < 20) return 'সন্ধ্যা';
+  return 'রাত';
+}
+
+export function formatDateTimeBn(isoOrDate: string, useBengaliDigits = true): string {
+  if (!isoOrDate) return '—';
+  if (!/T\d{2}:\d{2}/.test(isoOrDate)) {
+    return formatDateBn(isoOrDate, useBengaliDigits);
+  }
+
+  const parsed = new Date(isoOrDate);
+  if (Number.isNaN(parsed.getTime())) {
+    return formatDateBn(isoOrDate, useBengaliDigits);
+  }
+
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Dhaka',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).formatToParts(parsed);
+
+  const get = (type: string) => parts.find((p) => p.type === type)?.value ?? '00';
+  const year = get('year');
+  const monthIdx = Number(get('month')) - 1;
+  const day = Number(get('day'));
+  const hour24 = Number(get('hour')) % 24;
+  const minute = get('minute');
+
+  const mName = BN_MONTHS[monthIdx] ?? get('month');
+  const hour12 = hour24 % 12 === 0 ? 12 : hour24 % 12;
+  const period = getBengaliPeriodLabel(hour24);
+  const formatted = `${day} ${mName}, ${year} · ${period} ${hour12}:${minute}`;
+  return useBengaliDigits ? toBengaliDigits(formatted) : formatted;
 }
 
 export function generateId(prefix = 'id'): string {
@@ -149,11 +198,34 @@ export function generateIdempotencyKey(scope: string): string {
   return `${scope}_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
 }
 
+const STANDARD_MONTHLY_BILLS: { key: string; matchTokens: string[]; labelBn: string }[] = [
+  { key: 'gas', matchTokens: ['prod_bill_gas', 'gas bill', 'গ্যাস'], labelBn: 'গ্যাস বিল' },
+  { key: 'electricity', matchTokens: ['prod_bill_electricity', 'electricity', 'বিদ্যুৎ'], labelBn: 'বিদ্যুৎ বিল' },
+  { key: 'internet', matchTokens: ['prod_bill_internet', 'internet', 'wifi', 'ইন্টারনেট'], labelBn: 'ইন্টারনেট বিল' },
+  { key: 'rahim', matchTokens: ['prod_bill_rahim', 'rahim', 'রাহিম'], labelBn: 'রাহিমের বিল' },
+  { key: 'maid', matchTokens: ['prod_bill_maid', 'maid', 'househelp', 'কাজের মহিলা', 'বুয়া'], labelBn: 'কাজের মহিলার বিল' },
+  { key: 'milk', matchTokens: ['prod_bill_milk', 'milk bill', 'দুধ বিল', 'দুধ'], labelBn: 'দুধ বিল' },
+];
+
+function resolveMonthlyBillGroup(productId: string, productName: string, productNameBn: string): { key: string; labelBn: string } {
+  const hay = `${productId} ${productName} ${productNameBn}`.toLowerCase();
+  for (const def of STANDARD_MONTHLY_BILLS) {
+    if (def.matchTokens.some((tok) => hay.includes(tok))) {
+      return { key: def.key, labelBn: def.labelBn };
+    }
+  }
+  return {
+    key: `bill_${productId || productName}`,
+    labelBn: productNameBn || productName || 'অন্যান্য মাসিক বিল',
+  };
+}
+
 /**
  * Dynamic Monthly Grocery Report (Requirement D & E):
  * - Queries ONLY actual purchases for `monthKey`.
  * - NEVER emits rows for unused catalog products (zero-quantity items excluded).
  * - Groups strictly by (productId, unit) so incompatible units (Piece vs KG) are never merged blindly.
+ * - Rolls all Kacha Bazar categories together while separating Fruits, Medical, and 6 Monthly Bill subgroups.
  */
 export function computeMonthlyGroceryReport(
   purchases: GroceryPurchase[],
@@ -164,6 +236,17 @@ export function computeMonthlyGroceryReport(
   const categoryMap = new Map<string, number>();
 
   let totalSpentPaisa = 0;
+  let kachaBazarTotalPaisa = 0;
+  let fruitsTotalPaisa = 0;
+  let medicalTotalPaisa = 0;
+  let monthlyBillsTotalPaisa = 0;
+
+  const billGroupMap = new Map<string, MonthlyBillSubgroupSummary>(
+    STANDARD_MONTHLY_BILLS.map((def) => [
+      def.key,
+      { key: def.key, labelBn: def.labelBn, totalSpentPaisa: 0, entryCount: 0 },
+    ])
+  );
 
   for (const purchase of monthPurchases) {
     totalSpentPaisa += purchase.totalAmountPaisa;
@@ -195,6 +278,26 @@ export function computeMonthlyGroceryReport(
       }
 
       categoryMap.set(item.category, (categoryMap.get(item.category) ?? 0) + item.lineTotalPaisa);
+
+      if (item.category === 'Fruits') {
+        fruitsTotalPaisa += item.lineTotalPaisa;
+      } else if (item.category === 'Medical Expenses') {
+        medicalTotalPaisa += item.lineTotalPaisa;
+      } else if (item.category === 'Monthly Bills') {
+        monthlyBillsTotalPaisa += item.lineTotalPaisa;
+        const grp = resolveMonthlyBillGroup(item.productId, item.productName, item.productNameBn);
+        const cur = billGroupMap.get(grp.key) ?? {
+          key: grp.key,
+          labelBn: grp.labelBn,
+          totalSpentPaisa: 0,
+          entryCount: 0,
+        };
+        cur.totalSpentPaisa += item.lineTotalPaisa;
+        cur.entryCount += 1;
+        billGroupMap.set(grp.key, cur);
+      } else {
+        kachaBazarTotalPaisa += item.lineTotalPaisa;
+      }
     }
   }
 
@@ -212,6 +315,14 @@ export function computeMonthlyGroceryReport(
     .sort((a, b) => b.totalSpentPaisa - a.totalSpentPaisa)
     .slice(0, 6);
 
+  const groupedBreakdown: MonthlyGroceryGroupedBreakdown = {
+    kachaBazarTotalPaisa,
+    fruitsTotalPaisa,
+    medicalTotalPaisa,
+    monthlyBillsTotalPaisa,
+    monthlyBillGroups: Array.from(billGroupMap.values()),
+  };
+
   return {
     monthKey,
     totalSpentPaisa,
@@ -220,6 +331,58 @@ export function computeMonthlyGroceryReport(
     categoryTotals,
     mostFrequentProducts,
     mostExpensiveProducts,
+    groupedBreakdown,
+  };
+}
+
+export function computeDailyGroceryReport(
+  purchases: GroceryPurchase[],
+  dateStr: string
+): DailyGroceryReport {
+  const dayPurchases = purchases
+    .filter((p) => p.purchasedAt.slice(0, 10) === dateStr)
+    .sort((a, b) => a.purchasedAt.localeCompare(b.purchasedAt));
+
+  const productMap = new Map<string, MonthlyGroceryProductSummary>();
+  let totalSpentPaisa = 0;
+
+  for (const purchase of dayPurchases) {
+    totalSpentPaisa += purchase.totalAmountPaisa;
+    for (const item of purchase.items) {
+      if (item.quantity <= 0) continue;
+      const key = `${item.productId}::${item.unit}`;
+      const existing = productMap.get(key);
+      if (existing) {
+        existing.totalQuantity = Math.round((existing.totalQuantity + item.quantity) * 1000) / 1000;
+        existing.totalSpentPaisa += item.lineTotalPaisa;
+        existing.purchaseCount += 1;
+        existing.weightedAvgPricePaisa =
+          existing.totalQuantity > 0
+            ? Math.round(existing.totalSpentPaisa / existing.totalQuantity)
+            : 0;
+      } else {
+        productMap.set(key, {
+          productId: item.productId,
+          productName: item.productName,
+          productNameBn: item.productNameBn,
+          category: item.category,
+          unit: item.unit,
+          totalQuantity: Math.round(item.quantity * 1000) / 1000,
+          totalSpentPaisa: item.lineTotalPaisa,
+          weightedAvgPricePaisa:
+            item.quantity > 0 ? Math.round(item.lineTotalPaisa / item.quantity) : 0,
+          purchaseCount: 1,
+        });
+      }
+    }
+  }
+
+  return {
+    dateStr,
+    totalSpentPaisa,
+    purchaseCount: dayPurchases.length,
+    purchases: dayPurchases,
+    products: Array.from(productMap.values()).sort((a, b) => b.totalSpentPaisa - a.totalSpentPaisa),
   };
 }
 
@@ -304,6 +467,29 @@ export function computeAccountReconciliation(
   };
 }
 
+export function computePreviousUnpaidGroceryPaisa(
+  groceryPurchases: GroceryPurchase[],
+  grocerySettlements: GrocerySettlement[],
+  selectedMonthKey: string
+): number {
+  const existing = grocerySettlements.find((s) => s.monthKey === selectedMonthKey);
+  if (existing) return existing.previousUnpaidPaisa;
+  let unpaid = 0;
+  const months = new Set(
+    groceryPurchases
+      .filter((p) => p.monthKey < selectedMonthKey)
+      .map((p) => p.monthKey)
+  );
+  for (const mk of months) {
+    const bought = groceryPurchases
+      .filter((p) => p.monthKey === mk)
+      .reduce((s, p) => s + p.totalAmountPaisa, 0);
+    const paid = grocerySettlements.find((s) => s.monthKey === mk)?.paidPaisa ?? 0;
+    unpaid += Math.max(0, bought - paid);
+  }
+  return unpaid;
+}
+
 /**
  * Computes Overall Dashboard Balances cleanly separating Personal Assets from Custodial Liabilities.
  */
@@ -371,7 +557,9 @@ export function computeDashboardSummaries(params: {
 
   const monthSettlement = grocerySettlements.find((s) => s.monthKey === selectedMonthKey);
   const monthPaidPaisa = monthSettlement?.paidPaisa ?? 0;
-  const previousUnpaidPaisa = monthSettlement?.previousUnpaidPaisa ?? 0;
+  const previousUnpaidPaisa =
+    monthSettlement?.previousUnpaidPaisa ??
+    computePreviousUnpaidGroceryPaisa(groceryPurchases, grocerySettlements, selectedMonthKey);
   const monthDuePaisa = Math.max(
     0,
     monthPurchasesTotal + previousUnpaidPaisa - monthPaidPaisa
