@@ -297,6 +297,7 @@ CREATE TABLE IF NOT EXISTS public.grocery_purchases (
   purchased_at TEXT NOT NULL,
   vendor_name TEXT NOT NULL,
   account_id TEXT NOT NULL REFERENCES public.accounts(id) ON DELETE RESTRICT,
+  payment_splits JSONB NOT NULL DEFAULT '[]'::jsonb,
   notes TEXT,
   receipt_name TEXT,
   total_amount_paisa BIGINT NOT NULL CHECK (total_amount_paisa > 0),
@@ -305,6 +306,8 @@ CREATE TABLE IF NOT EXISTS public.grocery_purchases (
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   UNIQUE (owner_id, idempotency_key)
 );
+ALTER TABLE public.grocery_purchases
+  ADD COLUMN IF NOT EXISTS payment_splits JSONB NOT NULL DEFAULT '[]'::jsonb;
 CREATE INDEX IF NOT EXISTS idx_grocery_purchases_owner_month ON public.grocery_purchases (owner_id, month_key, purchased_at DESC);
 
 CREATE TABLE IF NOT EXISTS public.grocery_settlements (
@@ -556,13 +559,21 @@ CREATE POLICY "accounts_update" ON public.accounts
   FOR UPDATE USING (
     public.has_module_access(owner_id, 'accounts', 'edit')
     OR public.has_module_access(owner_id, 'personal', 'add')
+    OR public.has_module_access(owner_id, 'personal', 'delete')
     OR public.has_module_access(owner_id, 'grocery', 'add')
+    OR public.has_module_access(owner_id, 'grocery', 'delete')
     OR public.has_module_access(owner_id, 'trips', 'add')
+    OR public.has_module_access(owner_id, 'trips', 'delete')
     OR public.has_module_access(owner_id, 'direct_funds', 'add')
+    OR public.has_module_access(owner_id, 'direct_funds', 'delete')
     OR public.has_module_access(owner_id, 'custodial', 'add')
+    OR public.has_module_access(owner_id, 'custodial', 'delete')
     OR public.has_module_access(owner_id, 'cash_exchange', 'add')
+    OR public.has_module_access(owner_id, 'cash_exchange', 'delete')
     OR public.has_module_access(owner_id, 'loans', 'add')
+    OR public.has_module_access(owner_id, 'loans', 'delete')
     OR public.has_module_access(owner_id, 'special_expenses', 'add')
+    OR public.has_module_access(owner_id, 'special_expenses', 'delete')
   );
 
 DROP POLICY IF EXISTS "account_movements_insert" ON public.account_movements;
@@ -580,3 +591,19 @@ CREATE POLICY "audit_logs_insert" ON public.audit_logs
     public.is_workspace_member_active(owner_id)
     AND actor_uid = auth.uid()::text
   );
+
+-- ============================================================================
+-- 4. Grant Table & Function Privileges to Authenticated Users (RLS enforced)
+-- ============================================================================
+
+GRANT USAGE ON SCHEMA public TO authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO authenticated;
+REVOKE UPDATE, DELETE ON public.audit_logs FROM authenticated, anon;
+
+GRANT EXECUTE ON FUNCTION public.current_user_email() TO authenticated;
+GRANT EXECUTE ON FUNCTION public.is_workspace_owner(TEXT) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.is_workspace_member_active(TEXT) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.has_module_access(TEXT, TEXT, TEXT) TO authenticated;
+
+NOTIFY pgrst, 'reload schema';
+

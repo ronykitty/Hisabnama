@@ -183,7 +183,7 @@ export const DEFAULT_ACCOUNTS: {
   { id: 'acc_bkash', name: 'বিকাশ (bKash)', accountType: 'bkash' },
   { id: 'acc_nagad', name: 'নগদ (Nagad)', accountType: 'nagad' },
   { id: 'acc_rocket', name: 'রকেট (Rocket)', accountType: 'rocket' },
-  { id: 'acc_bank_main', name: 'প্রাইম / সিটি ব্যাংক (Main Bank)', accountType: 'bank', bankName: 'City Bank' },
+  { id: 'acc_bank_main', name: 'ব্যাংক / বাংলা QR (Bank)', accountType: 'bank', bankName: 'City / Prime Bank' },
 ];
 
 export const GROCERY_CATEGORIES = [
@@ -293,7 +293,7 @@ export const DEFAULT_GROCERY_PRODUCTS: SeedGroceryProductDef[] = [
   { id: 'prod_cauliflower', name: 'Cauliflower', nameBn: 'ফুলকপি', parentCategory: 'Vegetables', defaultUnit: 'Piece', defaultUnitPricePaisa: 5000 },
   { id: 'prod_broccoli', name: 'Broccoli', nameBn: 'ব্রকলি', parentCategory: 'Vegetables', defaultUnit: 'Piece', defaultUnitPricePaisa: 7000 },
   { id: 'prod_snake_gourd', name: 'Snake Gourd', nameBn: 'চিচিঙ্গা', parentCategory: 'Vegetables', defaultUnit: 'KG', defaultUnitPricePaisa: 6000 },
-  { id: 'prod_pointed_gourd', name: 'Pointed Gourd', nameBn: 'পটল', parentCategory: 'Vegetables', defaultUnit: 'KG', defaultUnitPricePaisa: 6500 },
+  { id: 'prod_pointed_gourd', name: 'Pointed Gourd', nameBn: 'পটোল', parentCategory: 'Vegetables', defaultUnit: 'KG', defaultUnitPricePaisa: 6500 },
   { id: 'prod_bottle_gourd', name: 'Bottle Gourd', nameBn: 'লাউ', parentCategory: 'Vegetables', defaultUnit: 'Piece', defaultUnitPricePaisa: 6500 },
   { id: 'prod_tamarind', name: 'Tamarind', nameBn: 'তেঁতুল', parentCategory: 'Vegetables', defaultUnit: 'KG', defaultUnitPricePaisa: 18000 },
   // Dairy & Sweets

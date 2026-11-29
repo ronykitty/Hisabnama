@@ -76,6 +76,7 @@ interface HisabContextValue {
   canView: (mod: ModuleKey) => boolean;
   canAdd: (mod: ModuleKey) => boolean;
   canEdit: (mod: ModuleKey) => boolean;
+  canDelete: (mod: ModuleKey) => boolean;
   canExport: (mod: ModuleKey) => boolean;
   // Ledger Data
   accounts: FinancialAccount[];
@@ -373,6 +374,8 @@ export function HisabProvider({ children }: { children: React.ReactNode }) {
     profile?.role === 'super_admin' || Boolean(profile?.permissions?.[mod]?.add);
   const canEdit = (mod: ModuleKey) =>
     profile?.role === 'super_admin' || Boolean(profile?.permissions?.[mod]?.edit);
+  const canDelete = (mod: ModuleKey) =>
+    profile?.role === 'super_admin' || Boolean(profile?.permissions?.[mod]?.delete);
   const canExport = (mod: ModuleKey) =>
     profile?.role === 'super_admin' ||
     Boolean(profile?.permissions?.[mod]?.export || profile?.permissions?.[mod]?.download);
@@ -425,6 +428,7 @@ export function HisabProvider({ children }: { children: React.ReactNode }) {
         canView,
         canAdd,
         canEdit,
+        canDelete,
         canExport,
         accounts,
         movements,

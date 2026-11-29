@@ -1,10 +1,23 @@
 import React, { useMemo, useState } from 'react';
-import { Plus } from 'lucide-react';
+import { Plus, Trash2 } from 'lucide-react';
 import { useHisab } from '../context/HisabContext.tsx';
+import { ConfirmActionModal } from './ConfirmActionModal.tsx';
 import { bdtToPaisa, formatBDT, formatDateBn, getDhakaDateStr, getDhakaNowIso, toBengaliDigits } from '../lib/money.ts';
-import { addContactLedgerEntry, createContactLedger, recordSpecialExpense } from '../lib/ledgerService.ts';
+import {
+  addContactLedgerEntry,
+  createContactLedger,
+  deleteContactLedger,
+  deleteSpecialExpense,
+  recordSpecialExpense,
+} from '../lib/ledgerService.ts';
 import { SPECIAL_EXPENSE_CATEGORIES } from '../lib/seedData.ts';
-import type { ContactLedgerType } from '../types/accounting.ts';
+import type { ContactLedger, ContactLedgerType, SpecialExpense } from '../types/accounting.ts';
+
+const CONTACT_ENTRY_TYPE_BN: Record<'repayment' | 'additional_borrowing' | 'interest', string> = {
+  repayment: 'কিস্তি / পরিশোধ',
+  additional_borrowing: 'অতিরিক্ত গ্রহণ/প্রদান',
+  interest: 'সুদ / মুনাফা',
+};
 
 export function LoansSpecialView({ initialTab = 'loans' }: { initialTab?: 'loans' | 'special' }) {
   const {
@@ -16,6 +29,7 @@ export function LoansSpecialView({ initialTab = 'loans' }: { initialTab?: 'loans
     useBengaliDigits,
     canView,
     canAdd,
+    canDelete,
   } = useHisab();
 
   const [tab, setTab] = useState<'loans' | 'special'>(initialTab);
@@ -49,6 +63,10 @@ export function LoansSpecialView({ initialTab = 'loans' }: { initialTab?: 'loans
 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [deleteTarget, setDeleteTarget] = useState<
+    { kind: 'contact'; ledger: ContactLedger } | { kind: 'special'; expense: SpecialExpense } | null
+  >(null);
+  const [deleteBusy, setDeleteBusy] = useState(false);
 
   const actor = firebaseUser && profile ? {
     uid: firebaseUser.uid,
@@ -143,11 +161,27 @@ export function LoansSpecialView({ initialTab = 'loans' }: { initialTab?: 'loans
     }
   };
 
+  const handleConfirmDelete = async () => {
+    if (!actor || !deleteTarget) return;
+    setDeleteBusy(true);
+    setError('');
+    try {
+      if (deleteTarget.kind === 'contact') {
+        await deleteContactLedger(actor, deleteTarget.ledger);
+      } else {
+        await deleteSpecialExpense(actor, deleteTarget.expense);
+      }
+      setDeleteTarget(null);
+    } finally {
+      setDeleteBusy(false);
+    }
+  };
+
   const typeLabel: Record<ContactLedgerType, string> = {
-    receivable: 'পাওনা (Receivable)',
-    payable: 'দেনা (Payable)',
-    loan_taken: 'গৃহীত ঋণ (Loan Taken)',
-    loan_given: 'প্রদত্ত ঋণ (Loan Given)',
+    receivable: 'পাওনা',
+    payable: 'দেনা',
+    loan_taken: 'গৃহীত ঋণ',
+    loan_given: 'প্রদত্ত ঋণ',
   };
 
   return (
@@ -160,7 +194,7 @@ export function LoansSpecialView({ initialTab = 'loans' }: { initialTab?: 'loans
           </p>
         </div>
 
-        <div className="flex items-center gap-1 p-1 bg-stone-200/70 dark:bg-[#10211C] rounded-xl w-fit">
+        <div className="flex items-center gap-1 p-1 bg-stone-200/70 dark:bg-[#10211C] rounded-xl w-fit max-w-full overflow-x-auto no-scrollbar">
           {canView('loans') && (
             <button
               onClick={() => setTab('loans')}
@@ -302,11 +336,23 @@ export function LoansSpecialView({ initialTab = 'loans' }: { initialTab?: 'loans
                       </div>
                       <h3 className="text-base font-bold">{c.personName}</h3>
                     </div>
-                    <div className="text-right">
-                      <div className="text-xs text-stone-500">অবশিষ্ট ব্যালেন্স</div>
-                      <div className="text-lg font-bold font-numeric text-[#0B5D4B] dark:text-emerald-400">
-                        {formatBDT(c.remainingPaisa, useBengaliDigits)}
+                    <div className="flex items-center gap-3">
+                      <div className="text-right">
+                        <div className="text-xs text-stone-500">অবশিষ্ট ব্যালেন্স</div>
+                        <div className="text-lg font-bold font-numeric text-[#0B5D4B] dark:text-emerald-400">
+                          {formatBDT(c.remainingPaisa, useBengaliDigits)}
+                        </div>
                       </div>
+                      {canDelete('loans') && (
+                        <button
+                          type="button"
+                          onClick={() => setDeleteTarget({ kind: 'contact', ledger: c })}
+                          className="p-1.5 rounded-lg text-stone-400 hover:text-red-600"
+                          title="ভুল খতিয়ান মুছুন"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      )}
                     </div>
                   </div>
 
@@ -330,7 +376,8 @@ export function LoansSpecialView({ initialTab = 'loans' }: { initialTab?: 'loans
                       {c.entries.map((en) => (
                         <div key={en.id} className="flex justify-between py-1 border-b border-stone-100 dark:border-[#182E27]">
                           <span>
-                            {formatDateBn(en.occurredAt)} · {en.entryType} {en.notes ? `— ${en.notes}` : ''}
+                            {formatDateBn(en.occurredAt)} · {CONTACT_ENTRY_TYPE_BN[en.entryType] ?? en.entryType}{' '}
+                            {en.notes ? `— ${en.notes}` : ''}
                           </span>
                           <span className="font-numeric font-semibold">
                             {formatBDT(en.amountPaisa, useBengaliDigits)}
@@ -483,7 +530,7 @@ export function LoansSpecialView({ initialTab = 'loans' }: { initialTab?: 'loans
                   checked={spRecurring}
                   onChange={(e) => setSpRecurring(e.target.checked)}
                 />
-                পুনরাবৃত্তিমূলক বার্ষিক খরচ (Recurring)
+                নিয়মিত বার্ষিক খরচ
               </label>
               <input
                 type="text"
@@ -531,7 +578,7 @@ export function LoansSpecialView({ initialTab = 'loans' }: { initialTab?: 'loans
                     .sort((a, b) => b.occurredAt.localeCompare(a.occurredAt))
                     .map((sp) => (
                       <div key={sp.id} className="py-2.5 flex items-center justify-between gap-2">
-                        <div>
+                        <div className="min-w-0">
                           <div className="font-bold">
                             {sp.title} · <span className="text-xs font-normal text-stone-500">{sp.category}</span>
                           </div>
@@ -539,9 +586,21 @@ export function LoansSpecialView({ initialTab = 'loans' }: { initialTab?: 'loans
                             {formatDateBn(sp.occurredAt)} {sp.notes ? `· ${sp.notes}` : ''}
                           </div>
                         </div>
-                        <span className="font-numeric font-bold text-rose-700 dark:text-rose-400">
-                          {formatBDT(sp.amountPaisa, useBengaliDigits)}
-                        </span>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span className="font-numeric font-bold text-rose-700 dark:text-rose-400">
+                            {formatBDT(sp.amountPaisa, useBengaliDigits)}
+                          </span>
+                          {canDelete('special_expenses') && (
+                            <button
+                              type="button"
+                              onClick={() => setDeleteTarget({ kind: 'special', expense: sp })}
+                              className="p-1 text-stone-400 hover:text-red-600"
+                              title="ভুল খরচ মুছুন"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
                       </div>
                     ))}
                 </div>
@@ -550,6 +609,36 @@ export function LoansSpecialView({ initialTab = 'loans' }: { initialTab?: 'loans
           </div>
         </div>
       )}
+
+      <ConfirmActionModal
+        open={Boolean(deleteTarget)}
+        title={
+          deleteTarget?.kind === 'contact'
+            ? 'পাওনা/দেনা খতিয়ানটি মুছে ফেলবেন?'
+            : 'বিশেষ খরচের এন্ট্রিটি মুছে ফেলবেন?'
+        }
+        description={
+          deleteTarget?.kind === 'contact'
+            ? 'খতিয়ানটি মুছে ফেললে সংশ্লিষ্ট অ্যাকাউন্টের সকল লেনদেন সমন্বয় হয়ে আগের অবস্থায় ফিরবে।'
+            : 'খরচটি মুছে ফেললে টাকা সংশ্লিষ্ট অ্যাকাউন্টে ফেরত যোগ হবে।'
+        }
+        details={
+          deleteTarget?.kind === 'contact'
+            ? `${deleteTarget.ledger.personName} · অবশিষ্ট ${formatBDT(
+                deleteTarget.ledger.remainingPaisa,
+                useBengaliDigits
+              )}`
+            : deleteTarget?.kind === 'special'
+            ? `${deleteTarget.expense.title} · ${formatBDT(
+                deleteTarget.expense.amountPaisa,
+                useBengaliDigits
+              )}`
+            : undefined
+        }
+        busy={deleteBusy}
+        onConfirm={handleConfirmDelete}
+        onClose={() => !deleteBusy && setDeleteTarget(null)}
+      />
     </div>
   );
 }

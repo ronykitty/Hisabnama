@@ -12,17 +12,21 @@
   }
 
   html {
-    font-family: 'Hind Siliguri', 'Noto Sans Bengali', 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+    font-family: 'Noto Sans Bengali', 'Hind Siliguri', 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
     scroll-behavior: smooth;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
   }
 
   body {
-    font-family: 'Hind Siliguri', 'Noto Sans Bengali', 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+    font-family: 'Noto Sans Bengali', 'Hind Siliguri', 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+    line-height: 1.55;
   }
 }
 
 .font-numeric {
-  font-family: 'Inter', 'JetBrains Mono', 'Noto Sans Bengali', monospace;
+  font-family: 'Inter', 'Noto Sans Bengali', 'Hind Siliguri', sans-serif;
   font-variant-numeric: tabular-nums;
 }
 
@@ -30,7 +34,20 @@
   font-variant-numeric: tabular-nums;
 }
 
+/* Clean horizontal scrolling for mobile tab bars without showing bulky scrollbars */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
 @media print {
+  @page {
+    size: A4 portrait;
+    margin: 12mm;
+  }
   .no-print {
     display: none !important;
   }

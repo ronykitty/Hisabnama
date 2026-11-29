@@ -1,9 +1,10 @@
 import React, { useMemo, useState } from 'react';
-import { Compass, Plus } from 'lucide-react';
+import { Compass, Plus, Trash2 } from 'lucide-react';
 import { useHisab } from '../context/HisabContext.tsx';
+import { ConfirmActionModal } from './ConfirmActionModal.tsx';
 import { bdtToPaisa, formatBDT, formatDateBn, getDhakaDateStr, getDhakaNowIso } from '../lib/money.ts';
-import { addTripExpense, createTrip } from '../lib/ledgerService.ts';
-import type { TripExpenseCategory } from '../types/accounting.ts';
+import { addTripExpense, createTrip, deleteTrip, deleteTripExpense } from '../lib/ledgerService.ts';
+import type { Trip, TripExpense, TripExpenseCategory } from '../types/accounting.ts';
 
 const TRIP_EXPENSE_CATS: { value: TripExpenseCategory; labelBn: string }[] = [
   { value: 'Accommodation', labelBn: 'আবাসন (হোটেল/রিসোর্ট)' },
@@ -14,8 +15,17 @@ const TRIP_EXPENSE_CATS: { value: TripExpenseCategory; labelBn: string }[] = [
   { value: 'Other', labelBn: 'অন্যান্য খরচ' },
 ];
 
+const TRANSPORT_LABEL_BN: Record<string, string> = {
+  Train: 'ট্রেন',
+  Bus: 'বাস',
+  Launch: 'লঞ্চ / নৌপথ',
+  Airplane: 'বিমান',
+  'Local Transport': 'স্থানীয় পরিবহন',
+  Mixed: 'মিশ্র পরিবহন',
+};
+
 export function TripsView() {
-  const { firebaseUser, profile, trips, tripExpenses, accounts, useBengaliDigits, canAdd } = useHisab();
+  const { firebaseUser, profile, trips, tripExpenses, accounts, useBengaliDigits, canAdd, canDelete } = useHisab();
 
   const [selectedTripId, setSelectedTripId] = useState<string>('');
   const [name, setName] = useState('');
@@ -34,6 +44,10 @@ export function TripsView() {
   const [expDate, setExpDate] = useState(() => getDhakaNowIso().slice(0, 16));
   const [expDesc, setExpDesc] = useState('');
   const [saving, setSaving] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<
+    { kind: 'trip'; trip: Trip } | { kind: 'expense'; expense: TripExpense } | null
+  >(null);
+  const [deleteBusy, setDeleteBusy] = useState(false);
 
   const actor = firebaseUser && profile ? {
     uid: firebaseUser.uid,
@@ -102,6 +116,25 @@ export function TripsView() {
       setSaving(false);
     }
   };
+
+  const handleConfirmDelete = async () => {
+    if (!actor || !deleteTarget) return;
+    setDeleteBusy(true);
+    try {
+      if (deleteTarget.kind === 'trip') {
+        await deleteTrip(actor, deleteTarget.trip);
+        if (selectedTripId === deleteTarget.trip.id) setSelectedTripId('');
+      } else {
+        await deleteTripExpense(actor, deleteTarget.expense);
+      }
+      setDeleteTarget(null);
+    } finally {
+      setDeleteBusy(false);
+    }
+  };
+
+  const getCategoryLabelBn = (cat: TripExpenseCategory) =>
+    TRIP_EXPENSE_CATS.find((c) => c.value === cat)?.labelBn ?? cat;
 
   return (
     <div className="space-y-6">
@@ -236,7 +269,8 @@ export function TripsView() {
                         activeTrip?.id === t.id ? 'text-emerald-100' : 'text-stone-500 dark:text-stone-400'
                       }`}
                     >
-                      {t.city}, {t.country} · {formatDateBn(t.startDate)} – {formatDateBn(t.endDate)} · {t.transportType}
+                      {t.city}, {t.country} · {formatDateBn(t.startDate)} – {formatDateBn(t.endDate)} ·{' '}
+                      {TRANSPORT_LABEL_BN[t.transportType] ?? t.transportType}
                     </div>
                   </button>
                 ))}
@@ -251,16 +285,28 @@ export function TripsView() {
                         {activeTrip.destination} · {activeTrip.city}, {activeTrip.country}
                       </p>
                     </div>
-                    <div className="text-right">
-                      <div className="text-xs text-stone-500">মোট ট্রিপ ব্যয়</div>
-                      <div className="text-xl font-bold font-numeric text-[#0B5D4B] dark:text-emerald-400">
-                        {formatBDT(activeTrip.totalExpensePaisa, useBengaliDigits)}
+                    <div className="flex items-center gap-3">
+                      <div className="text-right">
+                        <div className="text-xs text-stone-500">মোট ট্রিপ ব্যয়</div>
+                        <div className="text-xl font-bold font-numeric text-[#0B5D4B] dark:text-emerald-400">
+                          {formatBDT(activeTrip.totalExpensePaisa, useBengaliDigits)}
+                        </div>
                       </div>
+                      {canDelete('trips') && (
+                        <button
+                          type="button"
+                          onClick={() => setDeleteTarget({ kind: 'trip', trip: activeTrip })}
+                          className="p-2 rounded-lg border border-stone-200 dark:border-[#1E3A32] text-stone-400 hover:text-red-600"
+                          title="সম্পূর্ণ ট্রিপ মুছুন"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      )}
                     </div>
                   </div>
 
                   {canAdd('trips') && (
-                    <form onSubmit={handleAddExpense} className="grid grid-cols-1 sm:grid-cols-5 gap-2 items-end">
+                    <form onSubmit={handleAddExpense} className="grid grid-cols-1 sm:grid-cols-6 gap-2 items-end">
                       <div>
                         <label className="block text-xs mb-1">খরচের খাত</label>
                         <select
@@ -303,7 +349,16 @@ export function TripsView() {
                         </select>
                       </div>
                       <div>
-                        <label className="block text-xs mb-1">বিবরণ ও তারিখ</label>
+                        <label className="block text-xs mb-1">তারিখ ও সময়</label>
+                        <input
+                          type="datetime-local"
+                          value={expDate}
+                          onChange={(e) => setExpDate(e.target.value)}
+                          className="w-full px-2 py-2 rounded-lg border border-stone-200 dark:border-[#1E3A32] bg-stone-50 dark:bg-[#0B1411] text-xs"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs mb-1">বিবরণ</label>
                         <input
                           type="text"
                           value={expDesc}
@@ -330,22 +385,39 @@ export function TripsView() {
                           <th className="py-2">খাত</th>
                           <th className="py-2">বিবরণ</th>
                           <th className="py-2 text-right">পরিমাণ</th>
+                          {canDelete('trips') && <th className="py-2 text-right">মুছুন</th>}
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-stone-100 dark:divide-[#182E27]">
                         {activeTripExpenses.map((ex) => (
                           <tr key={ex.id}>
-                            <td className="py-2.5 text-xs text-stone-500">{formatDateBn(ex.occurredAt)}</td>
-                            <td className="py-2.5 text-xs font-semibold">{ex.category}</td>
-                            <td className="py-2.5 text-xs text-stone-600 dark:text-stone-300">{ex.description}</td>
-                            <td className="py-2.5 text-right font-numeric font-semibold">
+                            <td className="py-2.5 text-xs text-stone-500 whitespace-nowrap">
+                              {formatDateBn(ex.occurredAt)}
+                            </td>
+                            <td className="py-2.5 text-xs font-semibold">{getCategoryLabelBn(ex.category)}</td>
+                            <td className="py-2.5 text-xs text-stone-600 dark:text-stone-300">
+                              {ex.description || '—'}
+                            </td>
+                            <td className="py-2.5 text-right font-numeric font-semibold whitespace-nowrap">
                               {formatBDT(ex.amountPaisa, useBengaliDigits)}
                             </td>
+                            {canDelete('trips') && (
+                              <td className="py-2.5 text-right">
+                                <button
+                                  type="button"
+                                  onClick={() => setDeleteTarget({ kind: 'expense', expense: ex })}
+                                  className="p-1 text-stone-400 hover:text-red-600"
+                                  title="ভুল খরচ মুছুন"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </td>
+                            )}
                           </tr>
                         ))}
                         {activeTripExpenses.length === 0 && (
                           <tr>
-                            <td colSpan={4} className="py-6 text-center text-xs text-stone-400">
+                            <td colSpan={canDelete('trips') ? 5 : 4} className="py-6 text-center text-xs text-stone-400">
                               এই ট্রিপে এখনো কোনো খরচ যোগ করা হয়নি
                             </td>
                           </tr>
@@ -359,6 +431,31 @@ export function TripsView() {
           )}
         </div>
       </div>
+
+      <ConfirmActionModal
+        open={Boolean(deleteTarget)}
+        title={
+          deleteTarget?.kind === 'trip' ? 'ট্রিপটি স্থায়ীভাবে মুছে ফেলবেন?' : 'ট্রিপের এই খরচটি মুছবেন?'
+        }
+        description={
+          deleteTarget?.kind === 'trip'
+            ? 'ট্রিপের সকল খরচের টাকা সংশ্লিষ্ট অ্যাকাউন্টে ফেরত যোগ হবে এবং ব্যক্তিগত হিসাব থেকে বাদ পড়বে।'
+            : 'খরচের টাকা সংশ্লিষ্ট অ্যাকাউন্টে ফেরত যোগ হবে এবং ট্রিপের মোট ব্যয় সমন্বয় হবে।'
+        }
+        details={
+          deleteTarget?.kind === 'trip'
+            ? `${deleteTarget.trip.name} · মোট ব্যয় ${formatBDT(deleteTarget.trip.totalExpensePaisa, useBengaliDigits)}`
+            : deleteTarget?.kind === 'expense'
+            ? `${getCategoryLabelBn(deleteTarget.expense.category)} · ${formatBDT(
+                deleteTarget.expense.amountPaisa,
+                useBengaliDigits
+              )}`
+            : undefined
+        }
+        busy={deleteBusy}
+        onConfirm={handleConfirmDelete}
+        onClose={() => !deleteBusy && setDeleteTarget(null)}
+      />
     </div>
   );
 }

@@ -140,8 +140,8 @@ export function DashboardView({ onOpenQuickAdd }: { onOpenQuickAdd: () => void }
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="flex items-center gap-1 p-1 bg-stone-200/70 dark:bg-[#10211C] border border-stone-200 dark:border-[#1E3A32] rounded-xl">
+        <div className="flex flex-wrap items-center gap-2 max-w-full">
+          <div className="flex items-center gap-1 p-1 bg-stone-200/70 dark:bg-[#10211C] border border-stone-200 dark:border-[#1E3A32] rounded-xl overflow-x-auto no-scrollbar max-w-full">
             {[
               { id: 'current_month', label: 'চলতি মাস' },
               { id: 'prev_month', label: 'পূর্ববর্তী মাস' },
@@ -151,7 +151,7 @@ export function DashboardView({ onOpenQuickAdd }: { onOpenQuickAdd: () => void }
               <button
                 key={f.id}
                 onClick={() => setRangeFilter(f.id as typeof rangeFilter)}
-                className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
+                className={`px-3 py-1.5 rounded-lg text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
                   rangeFilter === f.id
                     ? 'bg-white dark:bg-[#0B5D4B] text-[#10211C] dark:text-white'
                     : 'text-stone-600 dark:text-stone-300'
@@ -261,12 +261,12 @@ export function DashboardView({ onOpenQuickAdd }: { onOpenQuickAdd: () => void }
             </div>
 
             <div className="bg-white dark:bg-[#10211C] border border-stone-200 dark:border-[#1E3A32] rounded-2xl p-5 space-y-2">
-              <div className="text-xs text-stone-500 dark:text-stone-400">সর্বমোট নিট ব্যক্তিগত ব্যালেন্স</div>
+              <div className="text-xs text-stone-500 dark:text-stone-400">সর্বকালীন নিট ব্যক্তিগত সঞ্চয়</div>
               <div className="text-2xl font-bold font-numeric">
                 {formatBDT(summaries.allTimePersonal.netBalancePaisa, useBengaliDigits)}
               </div>
               <div className="text-xs text-stone-500 dark:text-stone-400">
-                সর্বকালীন নিট সঞ্চয়
+                শুরু থেকে এখন পর্যন্ত
               </div>
             </div>
           </div>

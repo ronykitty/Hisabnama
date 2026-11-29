@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
-import { Plus, RotateCcw, Search, FolderPlus, CheckCircle2 } from 'lucide-react';
+import { Plus, RotateCcw, Search, FolderPlus, CheckCircle2, Trash2 } from 'lucide-react';
 import { useHisab } from '../context/HisabContext.tsx';
+import { ConfirmActionModal } from './ConfirmActionModal.tsx';
 import {
   bdtToPaisa,
   computeIncomeVsExpenseSummary,
@@ -11,6 +12,7 @@ import {
 import {
   createCustomCategory,
   createPersonalTransaction,
+  deletePersonalTransaction,
   reversePersonalTransaction,
 } from '../lib/ledgerService.ts';
 import type { PersonalTransaction } from '../types/accounting.ts';
@@ -25,6 +27,7 @@ export function PersonalLedgerView() {
     selectedMonthKey,
     useBengaliDigits,
     canAdd,
+    canDelete,
   } = useHisab();
 
   const [tab, setTab] = useState<'all' | 'income' | 'expense'>('all');
@@ -53,6 +56,13 @@ export function PersonalLedgerView() {
   const [newCatName, setNewCatName] = useState('');
   const [newCatNameBn, setNewCatNameBn] = useState('');
   const [newCatParentId, setNewCatParentId] = useState('');
+
+  // Confirm delete / reverse modal
+  const [confirmAction, setConfirmAction] = useState<{
+    mode: 'delete' | 'reverse';
+    tx: PersonalTransaction;
+  } | null>(null);
+  const [confirmBusy, setConfirmBusy] = useState(false);
 
   const actor = firebaseUser && profile ? {
     uid: firebaseUser.uid,
@@ -176,9 +186,24 @@ export function PersonalLedgerView() {
     }
   };
 
-  const handleReverse = async (tx: PersonalTransaction) => {
-    if (!actor) return;
-    await reversePersonalTransaction(actor, tx, 'ব্যবহারকারী কর্তৃক রিভার্সাল');
+  const handleConfirmAction = async (reason?: string) => {
+    if (!actor || !confirmAction) return;
+    setConfirmBusy(true);
+    setError('');
+    try {
+      if (confirmAction.mode === 'delete') {
+        await deletePersonalTransaction(actor, confirmAction.tx);
+      } else {
+        await reversePersonalTransaction(
+          actor,
+          confirmAction.tx,
+          reason || 'ব্যবহারকারী কর্তৃক সংশোধনী রিভার্সাল'
+        );
+      }
+      setConfirmAction(null);
+    } finally {
+      setConfirmBusy(false);
+    }
   };
 
   const getAccountName = (id: string) => accounts.find((a) => a.id === id)?.name ?? 'অজানা অ্যাকাউন্ট';
@@ -448,7 +473,7 @@ export function PersonalLedgerView() {
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-medium mb-1">উপকারভোগী</label>
+                  <label className="block text-xs font-medium mb-1">যার জন্য খরচ / প্রাপক</label>
                   <input
                     type="text"
                     value={beneficiary}
@@ -610,17 +635,30 @@ export function PersonalLedgerView() {
                           {tx.type === 'income' ? '+' : '-'}
                           {formatBDT(tx.amountPaisa, useBengaliDigits)}
                         </td>
-                        <td className="py-3 px-2 text-right">
-                          {!tx.isReversal && !isReversed && canAdd('personal') && (
-                            <button
-                              onClick={() => handleReverse(tx)}
-                              title="সংশোধনী রিভার্সাল"
-                              className="inline-flex items-center gap-1 text-xs text-stone-500 hover:text-amber-700 dark:hover:text-[#F2A93B]"
-                            >
-                              <RotateCcw className="w-3.5 h-3.5" /> রিভার্স
-                            </button>
-                          )}
-                          {isReversed && <span className="text-xs text-stone-400">রিভার্সড</span>}
+                        <td className="py-3 px-2 text-right whitespace-nowrap">
+                          <div className="inline-flex items-center justify-end gap-2">
+                            {!tx.isReversal && !isReversed && canAdd('personal') && (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmAction({ mode: 'reverse', tx })}
+                                title="সংশোধনী রিভার্সাল"
+                                className="inline-flex items-center gap-1 text-xs text-stone-500 hover:text-amber-700 dark:hover:text-[#F2A93B]"
+                              >
+                                <RotateCcw className="w-3.5 h-3.5" /> রিভার্স
+                              </button>
+                            )}
+                            {isReversed && <span className="text-xs text-stone-400">সংশোধিত</span>}
+                            {canDelete('personal') && !isDirectSurplus && !isReversed && (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmAction({ mode: 'delete', tx })}
+                                title="ভুল এন্ট্রি মুছুন"
+                                className="inline-flex items-center gap-1 text-xs text-stone-400 hover:text-red-600 p-1 rounded-lg"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </div>
                         </td>
                       </tr>
                     );
@@ -631,6 +669,37 @@ export function PersonalLedgerView() {
           )}
         </div>
       </div>
+
+      <ConfirmActionModal
+        open={Boolean(confirmAction)}
+        tone={confirmAction?.mode === 'reverse' ? 'warning' : 'danger'}
+        requireReason={confirmAction?.mode === 'reverse'}
+        reasonPlaceholder="সংশোধনের সংক্ষিপ্ত কারণ লিখুন (যেমন: ভুল পরিমাণ)"
+        title={
+          confirmAction?.mode === 'reverse'
+            ? 'সংশোধনী রিভার্সাল নিশ্চিত করুন'
+            : 'ভুল লেনদেনটি মুছে ফেলবেন?'
+        }
+        description={
+          confirmAction?.mode === 'reverse'
+            ? 'এতে মূল হিসাব অক্ষুণ্ণ রেখে বিপরীত একটি সংশোধনী এন্ট্রি যোগ হবে এবং অ্যাকাউন্টের স্থিতি সমন্বয় হবে।'
+            : 'এন্ট্রিটি মুছে ফেললে সংশ্লিষ্ট অ্যাকাউন্টের স্থিতি স্বয়ংক্রিয়ভাবে আগের অবস্থায় ফিরে আসবে এবং অডিট লগে সংরক্ষিত থাকবে।'
+        }
+        details={
+          confirmAction
+            ? `${formatDateBn(confirmAction.tx.occurredAt)} · ${confirmAction.tx.categoryName} · ${formatBDT(
+                confirmAction.tx.amountPaisa,
+                useBengaliDigits
+              )} (${getAccountName(confirmAction.tx.accountId)})`
+            : undefined
+        }
+        confirmLabel={
+          confirmAction?.mode === 'reverse' ? 'হ্যাঁ, রিভার্স করুন' : 'হ্যাঁ, মুছে ফেলুন'
+        }
+        busy={confirmBusy}
+        onConfirm={handleConfirmAction}
+        onClose={() => !confirmBusy && setConfirmAction(null)}
+      />
     </div>
   );
 }

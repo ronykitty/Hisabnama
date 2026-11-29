@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
-import { CheckCircle2, CornerUpLeft, Plus, ShieldAlert } from 'lucide-react';
+import { CheckCircle2, CornerUpLeft, Plus, ShieldAlert, Trash2 } from 'lucide-react';
 import { useHisab } from '../context/HisabContext.tsx';
+import { ConfirmActionModal } from './ConfirmActionModal.tsx';
 import {
   bdtToPaisa,
   computeCustodialSummary,
@@ -11,12 +12,22 @@ import {
 import {
   addDirectFundExpense,
   createDirectFund,
+  deleteCustodialEntry,
+  deleteDirectFund,
   recordCustodialEntry,
   settleDirectFundRetainSurplus,
   settleDirectFundReturnToSohag,
 } from '../lib/ledgerService.ts';
 import { DIRECT_FUND_CATEGORIES } from '../lib/seedData.ts';
-import type { CustodialEntryType } from '../types/accounting.ts';
+import type { CustodialEntry, CustodialEntryType, DirectFund } from '../types/accounting.ts';
+
+const CUSTODIAL_TYPE_BN: Record<CustodialEntryType, string> = {
+  opening: 'প্রারম্ভিক ব্যালেন্স',
+  deposit: 'আমানত জমা',
+  withdrawal: 'উত্তোলন / ফেরত',
+  payment_on_behalf: 'তাঁর পক্ষে পেমেন্ট',
+  transfer: 'ট্রান্সফার',
+};
 
 export function SohagLedgersView() {
   const {
@@ -28,6 +39,7 @@ export function SohagLedgersView() {
     useBengaliDigits,
     canView,
     canAdd,
+    canDelete,
   } = useHisab();
 
   const [tab, setTab] = useState<'direct' | 'custodial'>(
@@ -60,6 +72,10 @@ export function SohagLedgersView() {
 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [deleteTarget, setDeleteTarget] = useState<
+    { kind: 'fund'; fund: DirectFund } | { kind: 'custodial'; entry: CustodialEntry } | null
+  >(null);
+  const [deleteBusy, setDeleteBusy] = useState(false);
 
   const actor = firebaseUser && profile ? {
     uid: firebaseUser.uid,
@@ -185,6 +201,22 @@ export function SohagLedgersView() {
     }
   };
 
+  const handleConfirmDelete = async () => {
+    if (!actor || !deleteTarget) return;
+    setDeleteBusy(true);
+    setError('');
+    try {
+      if (deleteTarget.kind === 'fund') {
+        await deleteDirectFund(actor, deleteTarget.fund);
+      } else {
+        await deleteCustodialEntry(actor, deleteTarget.entry);
+      }
+      setDeleteTarget(null);
+    } finally {
+      setDeleteBusy(false);
+    }
+  };
+
   const getAccountName = (id: string) => accounts.find((a) => a.id === id)?.name ?? 'অ্যাকাউন্ট';
 
   return (
@@ -197,7 +229,7 @@ export function SohagLedgersView() {
           </p>
         </div>
 
-        <div className="flex items-center gap-1 p-1 bg-stone-200/70 dark:bg-[#10211C] rounded-xl w-fit">
+        <div className="flex items-center gap-1 p-1 bg-stone-200/70 dark:bg-[#10211C] rounded-xl w-fit max-w-full overflow-x-auto no-scrollbar">
           {canView('direct_funds') && (
             <button
               onClick={() => setTab('direct')}
@@ -205,7 +237,7 @@ export function SohagLedgersView() {
                 tab === 'direct' ? 'bg-[#0B5D4B] text-white' : 'text-stone-600 dark:text-stone-300'
               }`}
             >
-              ডিরেক্ট ফান্ড (Direct Funds)
+              ডিরেক্ট ফান্ড
             </button>
           )}
           {canView('custodial') && (
@@ -215,7 +247,7 @@ export function SohagLedgersView() {
                 tab === 'custodial' ? 'bg-[#0B5D4B] text-white' : 'text-stone-600 dark:text-stone-300'
               }`}
             >
-              কাস্টোডিয়াল ব্যালেন্স (Custodial)
+              কাস্টোডিয়াল ব্যালেন্স
             </button>
           )}
         </div>
@@ -324,9 +356,9 @@ export function SohagLedgersView() {
                       </div>
                       <h3 className="text-base font-bold">{f.purpose}</h3>
                     </div>
-                    <div className="text-xs font-bold">
+                    <div className="flex items-center gap-2 text-xs font-bold">
                       {f.status === 'ACTIVE' && (
-                        <span className="text-amber-700 dark:text-[#F2A93B]">সক্রিয় (ACTIVE)</span>
+                        <span className="text-amber-700 dark:text-[#F2A93B]">সক্রিয়</span>
                       )}
                       {f.status === 'SETTLED_RETAINED' && (
                         <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400">
@@ -335,7 +367,17 @@ export function SohagLedgersView() {
                         </span>
                       )}
                       {f.status === 'SETTLED_RETURNED' && (
-                        <span className="text-stone-500">ফেরত প্রদান সম্পন্ন (SETTLED_RETURNED)</span>
+                        <span className="text-stone-500">ফেরত প্রদান সম্পন্ন</span>
+                      )}
+                      {canDelete('direct_funds') && (
+                        <button
+                          type="button"
+                          onClick={() => setDeleteTarget({ kind: 'fund', fund: f })}
+                          className="p-1.5 rounded-lg text-stone-400 hover:text-red-600"
+                          title="ভুল ডিরেক্ট ফান্ড মুছুন"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
                       )}
                     </div>
                   </div>
@@ -619,24 +661,37 @@ export function SohagLedgersView() {
                       const isCredit = e.entryType === 'opening' || e.entryType === 'deposit';
                       return (
                         <div key={e.id} className="py-2.5 flex items-center justify-between gap-2">
-                          <div>
+                          <div className="min-w-0">
                             <div className="font-semibold">
-                              {formatDateBn(e.occurredAt)} · {e.entryType} · {getAccountName(e.accountId)}
+                              {formatDateBn(e.occurredAt)} · {CUSTODIAL_TYPE_BN[e.entryType] ?? e.entryType} ·{' '}
+                              {getAccountName(e.accountId)}
                             </div>
-                            <div className="text-xs text-stone-500">
+                            <div className="text-xs text-stone-500 truncate">
                               {e.recipient ? `প্রাপক: ${e.recipient} · ` : ''}
                               {e.reference ? `রেফ: ${e.reference} · ` : ''}
                               {e.notes}
                             </div>
                           </div>
-                          <span
-                            className={`font-numeric font-bold ${
-                              isCredit ? 'text-amber-700 dark:text-[#F2A93B]' : 'text-stone-700 dark:text-stone-300'
-                            }`}
-                          >
-                            {isCredit ? '+' : '-'}
-                            {formatBDT(e.amountPaisa, useBengaliDigits)}
-                          </span>
+                          <div className="flex items-center gap-2 shrink-0">
+                            <span
+                              className={`font-numeric font-bold ${
+                                isCredit ? 'text-amber-700 dark:text-[#F2A93B]' : 'text-stone-700 dark:text-stone-300'
+                              }`}
+                            >
+                              {isCredit ? '+' : '-'}
+                              {formatBDT(e.amountPaisa, useBengaliDigits)}
+                            </span>
+                            {canDelete('custodial') && (
+                              <button
+                                type="button"
+                                onClick={() => setDeleteTarget({ kind: 'custodial', entry: e })}
+                                className="p-1 text-stone-400 hover:text-red-600"
+                                title="ভুল এন্ট্রি মুছুন"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </div>
                         </div>
                       );
                     })}
@@ -647,6 +702,36 @@ export function SohagLedgersView() {
           </div>
         </div>
       )}
+
+      <ConfirmActionModal
+        open={Boolean(deleteTarget)}
+        title={
+          deleteTarget?.kind === 'fund'
+            ? 'ডিরেক্ট ফান্ডটি স্থায়ীভাবে মুছবেন?'
+            : 'কাস্টোডিয়াল এন্ট্রিটি মুছে ফেলবেন?'
+        }
+        description={
+          deleteTarget?.kind === 'fund'
+            ? 'এই ফান্ডের সকল অ্যাকাউন্ট লেনদেন (ও উদ্বৃত্ত আয়ে যুক্ত থাকলে সেটিও) সমন্বয় করে পূর্বের অবস্থায় ফিরিয়ে নেওয়া হবে।'
+            : 'এন্ট্রিটি মুছে ফেললে সংশ্লিষ্ট ব্যাংক/অ্যাকাউন্ট ব্যালেন্স স্বয়ংক্রিয়ভাবে সমন্বয় হবে।'
+        }
+        details={
+          deleteTarget?.kind === 'fund'
+            ? `${deleteTarget.fund.purpose} · প্রাপ্ত ${formatBDT(
+                deleteTarget.fund.amountReceivedPaisa,
+                useBengaliDigits
+              )}`
+            : deleteTarget?.kind === 'custodial'
+            ? `${CUSTODIAL_TYPE_BN[deleteTarget.entry.entryType]} · ${formatBDT(
+                deleteTarget.entry.amountPaisa,
+                useBengaliDigits
+              )}`
+            : undefined
+        }
+        busy={deleteBusy}
+        onConfirm={handleConfirmDelete}
+        onClose={() => !deleteBusy && setDeleteTarget(null)}
+      />
     </div>
   );
 }

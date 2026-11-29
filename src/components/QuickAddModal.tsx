@@ -488,7 +488,7 @@ export function QuickAddModal({ open, onClose, initialMode = 'expense' }: QuickA
 
           {mode === 'expense' && (
             <div>
-              <label className="block text-xs font-medium mb-1">উপকারভোগী / প্রাপক (ঐচ্ছিক)</label>
+              <label className="block text-xs font-medium mb-1">যার জন্য খরচ / প্রাপক (ঐচ্ছিক)</label>
               <input
                 type="text"
                 value={beneficiary}

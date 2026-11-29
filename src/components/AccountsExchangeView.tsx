@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
-import { ArrowLeftRight, CheckCircle2, Lock, RefreshCw } from 'lucide-react';
+import { ArrowLeftRight, CheckCircle2, Lock, RefreshCw, Trash2 } from 'lucide-react';
 import { useHisab } from '../context/HisabContext.tsx';
+import { ConfirmActionModal } from './ConfirmActionModal.tsx';
 import {
   bdtToPaisa,
   computeAccountReconciliation,
@@ -8,16 +9,27 @@ import {
   formatDateBn,
   formatMonthLabelBn,
   getDhakaNowIso,
+  toBengaliDigits,
 } from '../lib/money.ts';
 import {
   adjustAccountBalance,
   closeMonthSnapshot,
   completePendingCashExchange,
   createFinancialAccount,
+  deleteCashExchange,
   recordCashExchange,
   transferBetweenAccounts,
 } from '../lib/ledgerService.ts';
-import type { AccountType } from '../types/accounting.ts';
+import type { AccountType, CashExchange } from '../types/accounting.ts';
+
+const ACCOUNT_TYPE_BN: Record<AccountType, string> = {
+  bank: 'ব্যাংক / বাংলা QR',
+  cash: 'হাতে নগদ',
+  bkash: 'বিকাশ',
+  nagad: 'নগদ',
+  rocket: 'রকেট',
+  custom: 'কাস্টম',
+};
 
 export function AccountsExchangeView({ initialTab = 'accounts' }: { initialTab?: 'accounts' | 'exchange' }) {
   const {
@@ -32,6 +44,7 @@ export function AccountsExchangeView({ initialTab = 'accounts' }: { initialTab?:
     useBengaliDigits,
     canView,
     canAdd,
+    canDelete,
   } = useHisab();
 
   const [tab, setTab] = useState<'accounts' | 'exchange'>(initialTab);
@@ -66,6 +79,8 @@ export function AccountsExchangeView({ initialTab = 'accounts' }: { initialTab?:
 
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [deleteExchangeTarget, setDeleteExchangeTarget] = useState<CashExchange | null>(null);
+  const [deleteBusy, setDeleteBusy] = useState(false);
 
   const actor = firebaseUser && profile ? {
     uid: firebaseUser.uid,
@@ -193,6 +208,18 @@ export function AccountsExchangeView({ initialTab = 'accounts' }: { initialTab?:
     }
   };
 
+  const handleDeleteExchange = async () => {
+    if (!actor || !deleteExchangeTarget) return;
+    setDeleteBusy(true);
+    setError('');
+    try {
+      await deleteCashExchange(actor, deleteExchangeTarget);
+      setDeleteExchangeTarget(null);
+    } finally {
+      setDeleteBusy(false);
+    }
+  };
+
   const getAccountName = (id: string) => accounts.find((a) => a.id === id)?.name ?? 'অ্যাকাউন্ট';
 
   return (
@@ -205,7 +232,7 @@ export function AccountsExchangeView({ initialTab = 'accounts' }: { initialTab?:
           </p>
         </div>
 
-        <div className="flex items-center gap-1 p-1 bg-stone-200/70 dark:bg-[#10211C] rounded-xl w-fit">
+        <div className="flex items-center gap-1 p-1 bg-stone-200/70 dark:bg-[#10211C] rounded-xl w-fit max-w-full overflow-x-auto no-scrollbar">
           {canView('accounts') && (
             <button
               onClick={() => setTab('accounts')}
@@ -247,13 +274,13 @@ export function AccountsExchangeView({ initialTab = 'accounts' }: { initialTab?:
                   className="bg-white dark:bg-[#10211C] border border-stone-200 dark:border-[#1E3A32] rounded-2xl p-5 space-y-2"
                 >
                   <div className="flex items-center justify-between text-xs text-stone-500">
-                    <span className="uppercase tracking-wider">{acc.accountType}</span>
+                    <span>{ACCOUNT_TYPE_BN[acc.accountType] ?? acc.accountType}</span>
                     {rec.isReconciled ? (
                       <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400 font-semibold">
-                        <CheckCircle2 className="w-3.5 h-3.5" /> Reconciled
+                        <CheckCircle2 className="w-3.5 h-3.5" /> হিসাব সঠিক
                       </span>
                     ) : (
-                      <span className="text-amber-700 font-semibold">Mismatch</span>
+                      <span className="text-amber-700 font-semibold">অমিল</span>
                     )}
                   </div>
                   <div className="font-bold text-base">{acc.name}</div>
@@ -262,7 +289,9 @@ export function AccountsExchangeView({ initialTab = 'accounts' }: { initialTab?:
                   </div>
                   <div className="text-xs text-stone-500 flex justify-between pt-1 border-t border-stone-100 dark:border-[#1E3A32]">
                     <span>প্রারম্ভিক: {formatBDT(acc.openingBalancePaisa, useBengaliDigits)}</span>
-                    <span>মুভমেন্ট: {rec.movementCount}</span>
+                    <span>
+                      লেনদেন: {useBengaliDigits ? toBengaliDigits(rec.movementCount) : rec.movementCount}
+                    </span>
                   </div>
                 </div>
               );
@@ -403,12 +432,12 @@ export function AccountsExchangeView({ initialTab = 'accounts' }: { initialTab?:
                       onChange={(e) => setAccType(e.target.value as AccountType)}
                       className="px-2.5 py-2 rounded-lg border border-stone-200 dark:border-[#1E3A32] bg-stone-50 dark:bg-[#0B1411] text-xs"
                     >
-                      <option value="bank">Bank</option>
-                      <option value="cash">Cash</option>
-                      <option value="bkash">bKash</option>
-                      <option value="nagad">Nagad</option>
-                      <option value="rocket">Rocket</option>
-                      <option value="custom">Custom</option>
+                      <option value="bank">ব্যাংক / বাংলা QR (Bank)</option>
+                      <option value="cash">হাতে নগদ (Cash)</option>
+                      <option value="bkash">বিকাশ (bKash)</option>
+                      <option value="nagad">নগদ (Nagad)</option>
+                      <option value="rocket">রকেট (Rocket)</option>
+                      <option value="custom">কাস্টম (Custom)</option>
                     </select>
                     <input
                       type="number"
@@ -453,9 +482,9 @@ export function AccountsExchangeView({ initialTab = 'accounts' }: { initialTab?:
 
           {/* Recent Account Movements */}
           <div className="bg-white dark:bg-[#10211C] border border-stone-200 dark:border-[#1E3A32] rounded-2xl p-5 space-y-3">
-            <h3 className="text-sm font-bold">সাম্প্রতিক অ্যাকাউন্ট মুভমেন্ট ও অডিট ট্রেইল</h3>
+            <h3 className="text-sm font-bold">সাম্প্রতিক অ্যাকাউন্ট লেনদেন ও অডিট তালিকা</h3>
             {sortedMovements.length === 0 ? (
-              <p className="text-xs text-stone-400 py-4">কোনো অ্যাকাউন্ট মুভমেন্ট নেই।</p>
+              <p className="text-xs text-stone-400 py-4">কোনো অ্যাকাউন্ট লেনদেন নেই।</p>
             ) : (
               <div className="overflow-x-auto">
                 <table className="w-full text-left border-collapse text-xs">
@@ -617,7 +646,7 @@ export function AccountsExchangeView({ initialTab = 'accounts' }: { initialTab?:
                       </span>
                       {ex.status === 'COMPLETED' ? (
                         <span className="text-xs font-semibold text-emerald-700 dark:text-emerald-400">
-                          COMPLETED
+                          সম্পন্ন
                         </span>
                       ) : (
                         <button
@@ -625,6 +654,16 @@ export function AccountsExchangeView({ initialTab = 'accounts' }: { initialTab?:
                           className="px-2.5 py-1 rounded-lg bg-amber-600 text-white text-xs font-semibold"
                         >
                           নিষ্পত্তি করুন
+                        </button>
+                      )}
+                      {canDelete('cash_exchange') && (
+                        <button
+                          type="button"
+                          onClick={() => setDeleteExchangeTarget(ex)}
+                          className="p-1 text-stone-400 hover:text-red-600"
+                          title="ভুল ক্যাশ এক্সচেঞ্জ মুছুন"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
                         </button>
                       )}
                     </div>
@@ -635,6 +674,22 @@ export function AccountsExchangeView({ initialTab = 'accounts' }: { initialTab?:
           </div>
         </div>
       )}
+
+      <ConfirmActionModal
+        open={Boolean(deleteExchangeTarget)}
+        title="ক্যাশ এক্সচেঞ্জ এন্ট্রিটি মুছে ফেলবেন?"
+        description="এটি মুছে ফেললে সংশ্লিষ্ট উভয় অ্যাকাউন্টের ব্যালেন্স স্বয়ংক্রিয়ভাবে আগের অবস্থায় ফিরে আসবে।"
+        details={
+          deleteExchangeTarget
+            ? `${deleteExchangeTarget.personName} · ${formatDateBn(
+                deleteExchangeTarget.occurredAt
+              )} · ${formatBDT(deleteExchangeTarget.amountPaisa, useBengaliDigits)}`
+            : undefined
+        }
+        busy={deleteBusy}
+        onConfirm={handleDeleteExchange}
+        onClose={() => !deleteBusy && setDeleteExchangeTarget(null)}
+      />
     </div>
   );
 }

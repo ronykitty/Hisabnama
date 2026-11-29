@@ -224,6 +224,13 @@ export interface GroceryPurchaseItem {
   lineTotalPaisa: number;
 }
 
+export interface GroceryPaymentSplit {
+  accountId: string;
+  accountName?: string;
+  amountPaisa: number;
+  methodLabel?: string;
+}
+
 export interface GroceryPurchase {
   id: string;
   ownerId: string;
@@ -231,6 +238,7 @@ export interface GroceryPurchase {
   purchasedAt: string;
   vendorName: string;
   accountId: string;
+  paymentSplits?: GroceryPaymentSplit[];
   notes?: string;
   receiptName?: string;
   totalAmountPaisa: number;

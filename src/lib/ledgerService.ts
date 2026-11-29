@@ -28,6 +28,7 @@ import type {
   DirectFund,
   DirectFundExpenseItem,
   FinancialAccount,
+  GroceryPaymentSplit,
   GroceryProduct,
   GroceryPurchase,
   GroceryPurchaseItem,
@@ -266,6 +267,24 @@ export function mapGroceryProductRow(r: Record<string, unknown>): GroceryProduct
 }
 
 export function mapGroceryPurchaseRow(r: Record<string, unknown>): GroceryPurchase {
+  let rawNotes = r.notes ? String(r.notes) : undefined;
+  let splits: GroceryPaymentSplit[] | undefined = Array.isArray(r.payment_splits)
+    ? (r.payment_splits as GroceryPaymentSplit[])
+    : undefined;
+
+  if (rawNotes && rawNotes.includes('\n__SPLITS__:')) {
+    const [cleanNote, encoded] = rawNotes.split('\n__SPLITS__:');
+    rawNotes = cleanNote.trim() || undefined;
+    if ((!splits || splits.length === 0) && encoded) {
+      try {
+        const parsed = JSON.parse(encoded);
+        if (Array.isArray(parsed)) splits = parsed as GroceryPaymentSplit[];
+      } catch {
+        // ignore malformed fallback
+      }
+    }
+  }
+
   return {
     id: String(r.id),
     ownerId: String(r.owner_id),
@@ -273,7 +292,8 @@ export function mapGroceryPurchaseRow(r: Record<string, unknown>): GroceryPurcha
     purchasedAt: String(r.purchased_at),
     vendorName: String(r.vendor_name),
     accountId: String(r.account_id),
-    notes: r.notes ? String(r.notes) : undefined,
+    paymentSplits: splits && splits.length > 0 ? splits : undefined,
+    notes: rawNotes,
     receiptName: r.receipt_name ? String(r.receipt_name) : undefined,
     totalAmountPaisa: Number(r.total_amount_paisa ?? 0),
     items: (r.items as GroceryPurchaseItem[]) ?? [],
@@ -1019,6 +1039,59 @@ export async function reversePersonalTransaction(
   return revId;
 }
 
+export async function deletePersonalTransaction(
+  actor: ActorContext,
+  tx: PersonalTransaction
+): Promise<void> {
+  if (tx.linkedDirectFundId) {
+    throw new Error('ডিরেক্ট ফান্ড থেকে যুক্ত আয় এখান থেকে সরাসরি মোছা যাবে না; সংশ্লিষ্ট ডিরেক্ট ফান্ড থেকে পরিচালনা করুন।');
+  }
+  const sb = requireSupabase();
+
+  // Check if any reversal references this transaction
+  const { data: revRows, error: revCheckErr } = await sb
+    .from('personal_transactions')
+    .select('id')
+    .eq('owner_id', actor.ownerId)
+    .eq('reverses_transaction_id', tx.id)
+    .limit(1);
+  throwIfError(revCheckErr, 'personal tx reversal check');
+  if (revRows && revRows.length > 0) {
+    throw new Error('এই লেনদেনের বিপরীতে ইতিমধ্যেই একটি রিভার্সাল এন্ট্রি রয়েছে।');
+  }
+
+  const { error: delErr } = await sb
+    .from('personal_transactions')
+    .delete()
+    .eq('id', tx.id)
+    .eq('owner_id', actor.ownerId);
+  throwIfError(delErr, 'deletePersonalTransaction');
+
+  // Compensate account balance so opening + movements === current remains exact
+  let deltaPaisa = tx.type === 'income' ? -tx.amountPaisa : tx.amountPaisa;
+  if (tx.isReversal) deltaPaisa = -deltaPaisa;
+
+  await applyAccountDelta({
+    ownerId: actor.ownerId,
+    accountId: tx.accountId,
+    deltaPaisa,
+    movementType: 'entry_deleted_reversal',
+    referenceModule: 'personal_transactions',
+    referenceId: tx.id,
+    occurredAt: getDhakaNowIso(),
+    description: `ভুল এন্ট্রি বাতিল (${tx.categoryName})`,
+  });
+
+  await writeAuditLog(
+    actor,
+    'DELETE_PERSONAL_TX',
+    'personal',
+    tx.id,
+    `ভুল ব্যক্তিগত লেনদেন বাতিল: ${tx.categoryName}`
+  );
+  emitLedgerChanged();
+}
+
 // ---------- TRIP MANAGEMENT ----------
 
 export async function createTrip(
@@ -1144,6 +1217,83 @@ export async function addTripExpense(
   return expId;
 }
 
+export async function deleteTripExpense(
+  actor: ActorContext,
+  expense: TripExpense
+): Promise<void> {
+  const sb = requireSupabase();
+
+  const { error: delErr } = await sb
+    .from('trip_expenses')
+    .delete()
+    .eq('id', expense.id)
+    .eq('owner_id', actor.ownerId);
+  throwIfError(delErr, 'deleteTripExpense');
+
+  if (expense.linkedPersonalTxId) {
+    await sb
+      .from('personal_transactions')
+      .delete()
+      .eq('id', expense.linkedPersonalTxId)
+      .eq('owner_id', actor.ownerId);
+  }
+
+  const { data: tripData } = await sb
+    .from('trips')
+    .select('id, name, total_expense_paisa')
+    .eq('id', expense.tripId)
+    .eq('owner_id', actor.ownerId)
+    .maybeSingle();
+
+  if (tripData) {
+    const nextTotal = Math.max(0, Number(tripData.total_expense_paisa ?? 0) - expense.amountPaisa);
+    await sb
+      .from('trips')
+      .update({ total_expense_paisa: nextTotal, updated_at: new Date().toISOString() })
+      .eq('id', expense.tripId)
+      .eq('owner_id', actor.ownerId);
+  }
+
+  await applyAccountDelta({
+    ownerId: actor.ownerId,
+    accountId: expense.accountId,
+    deltaPaisa: expense.amountPaisa,
+    movementType: 'trip_expense_deleted',
+    referenceModule: 'trips',
+    referenceId: expense.id,
+    occurredAt: getDhakaNowIso(),
+    description: `ভুল ট্রিপ খরচ বাতিল: ${expense.description || expense.category}`,
+  });
+
+  await writeAuditLog(actor, 'DELETE_TRIP_EXPENSE', 'trips', expense.id, `ট্রিপ খরচ বাতিল: ${expense.category}`);
+  emitLedgerChanged();
+}
+
+export async function deleteTrip(actor: ActorContext, trip: Trip): Promise<void> {
+  const sb = requireSupabase();
+  const { data: expRows, error: expErr } = await sb
+    .from('trip_expenses')
+    .select('*')
+    .eq('trip_id', trip.id)
+    .eq('owner_id', actor.ownerId);
+  throwIfError(expErr, 'deleteTrip fetch expenses');
+
+  const expenses = (expRows ?? []).map(mapTripExpenseRow);
+  for (const ex of expenses) {
+    await deleteTripExpense(actor, ex);
+  }
+
+  const { error: delTripErr } = await sb
+    .from('trips')
+    .delete()
+    .eq('id', trip.id)
+    .eq('owner_id', actor.ownerId);
+  throwIfError(delTripErr, 'deleteTrip');
+
+  await writeAuditLog(actor, 'DELETE_TRIP', 'trips', trip.id, `ট্রিপ বাতিল: ${trip.name}`);
+  emitLedgerChanged();
+}
+
 // ---------- HOUSEHOLD GROCERY ACCOUNTING & SETTLEMENT ----------
 
 export async function createGroceryProduct(
@@ -1197,6 +1347,7 @@ export async function recordGroceryPurchase(
     purchasedAt: string;
     vendorName: string;
     accountId: string;
+    paymentSplits?: GroceryPaymentSplit[];
     notes?: string;
     receiptName?: string;
     items: Omit<GroceryPurchaseItem, 'lineTotalPaisa'>[];
@@ -1211,36 +1362,64 @@ export async function recordGroceryPurchase(
   const totalAmountPaisa = computedItems.reduce((s, i) => s + i.lineTotalPaisa, 0);
   if (totalAmountPaisa <= 0) throw new Error('মোট ক্রয়মূল্য শূন্যের বেশি হতে হবে।');
 
+  const normalizedSplits: GroceryPaymentSplit[] =
+    input.paymentSplits && input.paymentSplits.length > 0
+      ? input.paymentSplits.filter((sp) => sp.accountId && sp.amountPaisa > 0)
+      : [{ accountId: input.accountId, amountPaisa: totalAmountPaisa }];
+
+  const splitSum = normalizedSplits.reduce((s, sp) => s + sp.amountPaisa, 0);
+  if (normalizedSplits.length === 0 || splitSum !== totalAmountPaisa) {
+    throw new Error('পেমেন্ট বিভাজনের যোগফল অবশ্যই মোট বাজার বিলের সমান হতে হবে।');
+  }
+
+  const primaryAccountId = normalizedSplits[0].accountId;
   const sb = requireSupabase();
   const purchaseId = generateId('gp');
   const monthKey = getDhakaMonthKey(input.purchasedAt);
   const settlementId = `${actor.ownerId.slice(0, 8)}_settle_${monthKey.replace('-', '_')}`;
+  const cleanNotes = input.notes?.trim() || null;
 
-  const { error: purErr } = await sb.from('grocery_purchases').insert({
+  const basePayload = {
     id: purchaseId,
     owner_id: actor.ownerId,
     month_key: monthKey,
     purchased_at: input.purchasedAt,
     vendor_name: input.vendorName.trim() || 'স্থানীয় বাজার',
-    account_id: input.accountId,
-    notes: input.notes?.trim() || null,
+    account_id: primaryAccountId,
+    notes: cleanNotes,
     receipt_name: input.receiptName?.trim() || null,
     total_amount_paisa: totalAmountPaisa,
     items: computedItems,
     idempotency_key: input.idempotencyKey ?? generateIdempotencyKey('gp'),
+  };
+
+  let { error: purErr } = await sb.from('grocery_purchases').insert({
+    ...basePayload,
+    payment_splits: normalizedSplits,
   });
+
+  if (purErr && purErr.message.includes('payment_splits')) {
+    const fallbackNotes = `${cleanNotes ?? ''}\n__SPLITS__:${JSON.stringify(normalizedSplits)}`;
+    const retry = await sb.from('grocery_purchases').insert({
+      ...basePayload,
+      notes: fallbackNotes,
+    });
+    purErr = retry.error;
+  }
   throwIfError(purErr, 'recordGroceryPurchase insert');
 
-  await applyAccountDelta({
-    ownerId: actor.ownerId,
-    accountId: input.accountId,
-    deltaPaisa: -totalAmountPaisa,
-    movementType: 'grocery_purchase',
-    referenceModule: 'grocery_purchases',
-    referenceId: purchaseId,
-    occurredAt: input.purchasedAt,
-    description: `মাসিক বাজার (${input.vendorName || 'বাজার'})`,
-  });
+  for (const sp of normalizedSplits) {
+    await applyAccountDelta({
+      ownerId: actor.ownerId,
+      accountId: sp.accountId,
+      deltaPaisa: -sp.amountPaisa,
+      movementType: 'grocery_purchase',
+      referenceModule: 'grocery_purchases',
+      referenceId: purchaseId,
+      occurredAt: input.purchasedAt,
+      description: `মাসিক বাজার (${input.vendorName || 'বাজার'})${sp.methodLabel ? ` · ${sp.methodLabel}` : ''}`,
+    });
+  }
 
   // Update or initialize monthly grocery settlement ledger
   const { data: settleRow, error: settleFetchErr } = await sb
@@ -1290,6 +1469,74 @@ export async function recordGroceryPurchase(
   );
   emitLedgerChanged();
   return purchaseId;
+}
+
+export async function deleteGroceryPurchase(
+  actor: ActorContext,
+  purchase: GroceryPurchase
+): Promise<void> {
+  const sb = requireSupabase();
+  const { error: delErr } = await sb
+    .from('grocery_purchases')
+    .delete()
+    .eq('id', purchase.id)
+    .eq('owner_id', actor.ownerId);
+  throwIfError(delErr, 'deleteGroceryPurchase');
+
+  const splits: GroceryPaymentSplit[] =
+    purchase.paymentSplits && purchase.paymentSplits.length > 0
+      ? purchase.paymentSplits
+      : [{ accountId: purchase.accountId, amountPaisa: purchase.totalAmountPaisa }];
+
+  for (const sp of splits) {
+    await applyAccountDelta({
+      ownerId: actor.ownerId,
+      accountId: sp.accountId,
+      deltaPaisa: sp.amountPaisa,
+      movementType: 'grocery_purchase_deleted',
+      referenceModule: 'grocery_purchases',
+      referenceId: purchase.id,
+      occurredAt: getDhakaNowIso(),
+      description: `ভুল বাজার এন্ট্রি বাতিল (${purchase.vendorName})`,
+    });
+  }
+
+  const { data: settleRow } = await sb
+    .from('grocery_settlements')
+    .select('*')
+    .eq('owner_id', actor.ownerId)
+    .eq('month_key', purchase.monthKey)
+    .maybeSingle();
+
+  if (settleRow) {
+    const s = mapGrocerySettlementRow(settleRow);
+    const newTotal = Math.max(0, s.totalGroceryPaisa - purchase.totalAmountPaisa);
+    const remaining = Math.max(0, newTotal + s.previousUnpaidPaisa - s.paidPaisa);
+    const status =
+      newTotal + s.previousUnpaidPaisa === 0 || remaining === 0
+        ? 'PAID'
+        : s.paidPaisa > 0
+        ? 'PARTIALLY_PAID'
+        : 'UNPAID';
+    await sb
+      .from('grocery_settlements')
+      .update({
+        total_grocery_paisa: newTotal,
+        remaining_due_paisa: remaining,
+        status,
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', s.id);
+  }
+
+  await writeAuditLog(
+    actor,
+    'DELETE_GROCERY',
+    'grocery',
+    purchase.id,
+    `ভুল বাজার এন্ট্রি বাতিল (${purchase.monthKey}): ${purchase.vendorName}`
+  );
+  emitLedgerChanged();
 }
 
 export async function recordGrocerySettlementPayment(
@@ -1388,6 +1635,68 @@ export async function recordGrocerySettlementPayment(
   );
   emitLedgerChanged();
   return settlementId;
+}
+
+export async function deleteGrocerySettlementPayment(
+  actor: ActorContext,
+  monthKey: string,
+  paymentId: string
+): Promise<void> {
+  const sb = requireSupabase();
+  const { data: settleRow, error: fetchErr } = await sb
+    .from('grocery_settlements')
+    .select('*')
+    .eq('owner_id', actor.ownerId)
+    .eq('month_key', monthKey)
+    .maybeSingle();
+  throwIfError(fetchErr, 'deleteGrocerySettlementPayment fetch');
+  if (!settleRow) throw new Error('নিষ্পত্তি রেকর্ড পাওয়া যায়নি।');
+
+  const s = mapGrocerySettlementRow(settleRow);
+  const target = s.payments.find((p) => p.id === paymentId);
+  if (!target) throw new Error('পেমেন্ট এন্ট্রি পাওয়া যায়নি।');
+
+  const nextPayments = s.payments.filter((p) => p.id !== paymentId);
+  const nextPaid = Math.max(0, s.paidPaisa - target.amountPaisa);
+  const remaining = Math.max(0, s.totalGroceryPaisa + s.previousUnpaidPaisa - nextPaid);
+  const status =
+    s.totalGroceryPaisa + s.previousUnpaidPaisa > 0 && remaining === 0
+      ? 'PAID'
+      : nextPaid > 0
+      ? 'PARTIALLY_PAID'
+      : 'UNPAID';
+
+  const { error: updErr } = await sb
+    .from('grocery_settlements')
+    .update({
+      paid_paisa: nextPaid,
+      remaining_due_paisa: remaining,
+      status,
+      payments: nextPayments,
+      updated_at: new Date().toISOString(),
+    })
+    .eq('id', s.id);
+  throwIfError(updErr, 'deleteGrocerySettlementPayment update');
+
+  await applyAccountDelta({
+    ownerId: actor.ownerId,
+    accountId: target.accountId,
+    deltaPaisa: -target.amountPaisa,
+    movementType: 'grocery_settlement_deleted',
+    referenceModule: 'grocery_settlements',
+    referenceId: s.id,
+    occurredAt: getDhakaNowIso(),
+    description: `ভুল নিষ্পত্তি পেমেন্ট বাতিল (${monthKey})`,
+  });
+
+  await writeAuditLog(
+    actor,
+    'DELETE_GROCERY_PAYMENT',
+    'grocery',
+    s.id,
+    `ভুল বাজার পেমেন্ট বাতিল (${monthKey})`
+  );
+  emitLedgerChanged();
 }
 
 // ---------- SOHAG BHAI DIRECT FUNDS & SURPLUS RECOGNITION (REQ A) ----------
@@ -1641,6 +1950,60 @@ export async function settleDirectFundReturnToSohag(
   emitLedgerChanged();
 }
 
+export async function deleteDirectFund(actor: ActorContext, fund: DirectFund): Promise<void> {
+  const sb = requireSupabase();
+
+  // Reverse exact account movements recorded for this fund
+  const { data: movRows, error: movErr } = await sb
+    .from('account_movements')
+    .select('account_id, direction, amount_paisa')
+    .eq('owner_id', actor.ownerId)
+    .eq('reference_module', 'direct_funds')
+    .eq('reference_id', fund.id);
+  throwIfError(movErr, 'deleteDirectFund movements fetch');
+
+  const netByAcc = new Map<string, number>();
+  for (const m of movRows ?? []) {
+    const accId = String(m.account_id);
+    const amt = Number(m.amount_paisa ?? 0);
+    const signed = m.direction === 'credit' ? amt : -amt;
+    netByAcc.set(accId, (netByAcc.get(accId) ?? 0) + signed);
+  }
+
+  if (fund.surplusIncomeTxId) {
+    await sb
+      .from('personal_transactions')
+      .delete()
+      .eq('id', fund.surplusIncomeTxId)
+      .eq('owner_id', actor.ownerId);
+  }
+
+  const { error: delErr } = await sb
+    .from('direct_funds')
+    .delete()
+    .eq('id', fund.id)
+    .eq('owner_id', actor.ownerId);
+  throwIfError(delErr, 'deleteDirectFund');
+
+  for (const [accId, netDelta] of netByAcc.entries()) {
+    if (netDelta !== 0) {
+      await applyAccountDelta({
+        ownerId: actor.ownerId,
+        accountId: accId,
+        deltaPaisa: -netDelta,
+        movementType: 'direct_fund_deleted',
+        referenceModule: 'direct_funds',
+        referenceId: fund.id,
+        occurredAt: getDhakaNowIso(),
+        description: `ডিরেক্ট ফান্ড বাতিল: ${fund.purpose}`,
+      });
+    }
+  }
+
+  await writeAuditLog(actor, 'DELETE_DIRECT_FUND', 'direct_funds', fund.id, `ডিরেক্ট ফান্ড বাতিল: ${fund.purpose}`);
+  emitLedgerChanged();
+}
+
 // ---------- SOHAG BHAI CUSTODIAL LEDGER (SECTION 8) ----------
 
 export async function recordCustodialEntry(
@@ -1690,6 +2053,34 @@ export async function recordCustodialEntry(
   await writeAuditLog(actor, 'CUSTODIAL_ENTRY', 'custodial', entryId, `কাস্টোডিয়াল এন্ট্রি: ${input.entryType}`);
   emitLedgerChanged();
   return entryId;
+}
+
+export async function deleteCustodialEntry(
+  actor: ActorContext,
+  entry: CustodialEntry
+): Promise<void> {
+  const sb = requireSupabase();
+  const { error: delErr } = await sb
+    .from('custodial_ledger')
+    .delete()
+    .eq('id', entry.id)
+    .eq('owner_id', actor.ownerId);
+  throwIfError(delErr, 'deleteCustodialEntry');
+
+  const isCredit = entry.entryType === 'opening' || entry.entryType === 'deposit';
+  await applyAccountDelta({
+    ownerId: actor.ownerId,
+    accountId: entry.accountId,
+    deltaPaisa: isCredit ? -entry.amountPaisa : entry.amountPaisa,
+    movementType: 'custodial_entry_deleted',
+    referenceModule: 'custodial_ledger',
+    referenceId: entry.id,
+    occurredAt: getDhakaNowIso(),
+    description: `ভুল কাস্টোডিয়াল এন্ট্রি বাতিল`,
+  });
+
+  await writeAuditLog(actor, 'DELETE_CUSTODIAL_ENTRY', 'custodial', entry.id, `কাস্টোডিয়াল এন্ট্রি বাতিল`);
+  emitLedgerChanged();
 }
 
 // ---------- BHABHI & SAKINA CASH EXCHANGE (SECTION 9) ----------
@@ -1802,6 +2193,52 @@ export async function completePendingCashExchange(
     'cash_exchange',
     exchange.id,
     `ক্যাশ এক্সচেঞ্জ সম্পন্ন: ${exchange.personName}`
+  );
+  emitLedgerChanged();
+}
+
+export async function deleteCashExchange(
+  actor: ActorContext,
+  exchange: CashExchange
+): Promise<void> {
+  const sb = requireSupabase();
+  const { error: delErr } = await sb
+    .from('cash_exchanges')
+    .delete()
+    .eq('id', exchange.id)
+    .eq('owner_id', actor.ownerId);
+  throwIfError(delErr, 'deleteCashExchange');
+
+  if (exchange.status === 'COMPLETED') {
+    const nowIso = getDhakaNowIso();
+    await applyAccountDelta({
+      ownerId: actor.ownerId,
+      accountId: exchange.sourceAccountId,
+      deltaPaisa: -exchange.amountPaisa,
+      movementType: 'cash_exchange_deleted',
+      referenceModule: 'cash_exchanges',
+      referenceId: exchange.id,
+      occurredAt: nowIso,
+      description: `ভুল ক্যাশ এক্সচেঞ্জ বাতিল (${exchange.personName})`,
+    });
+    await applyAccountDelta({
+      ownerId: actor.ownerId,
+      accountId: exchange.destinationAccountId,
+      deltaPaisa: exchange.amountPaisa,
+      movementType: 'cash_exchange_deleted',
+      referenceModule: 'cash_exchanges',
+      referenceId: exchange.id,
+      occurredAt: nowIso,
+      description: `ভুল ক্যাশ এক্সচেঞ্জ বাতিল (${exchange.personName})`,
+    });
+  }
+
+  await writeAuditLog(
+    actor,
+    'DELETE_CASH_EXCHANGE',
+    'cash_exchange',
+    exchange.id,
+    `ক্যাশ এক্সচেঞ্জ বাতিল: ${exchange.personName}`
   );
   emitLedgerChanged();
 }
@@ -1953,6 +2390,53 @@ export async function addContactLedgerEntry(
   emitLedgerChanged();
 }
 
+export async function deleteContactLedger(
+  actor: ActorContext,
+  ledger: ContactLedger
+): Promise<void> {
+  const sb = requireSupabase();
+  const { data: movRows, error: movErr } = await sb
+    .from('account_movements')
+    .select('account_id, direction, amount_paisa')
+    .eq('owner_id', actor.ownerId)
+    .eq('reference_module', 'contacts_ledger')
+    .eq('reference_id', ledger.id);
+  throwIfError(movErr, 'deleteContactLedger movements fetch');
+
+  const netByAcc = new Map<string, number>();
+  for (const m of movRows ?? []) {
+    const accId = String(m.account_id);
+    const amt = Number(m.amount_paisa ?? 0);
+    const signed = m.direction === 'credit' ? amt : -amt;
+    netByAcc.set(accId, (netByAcc.get(accId) ?? 0) + signed);
+  }
+
+  const { error: delErr } = await sb
+    .from('contacts_ledger')
+    .delete()
+    .eq('id', ledger.id)
+    .eq('owner_id', actor.ownerId);
+  throwIfError(delErr, 'deleteContactLedger');
+
+  for (const [accId, netDelta] of netByAcc.entries()) {
+    if (netDelta !== 0) {
+      await applyAccountDelta({
+        ownerId: actor.ownerId,
+        accountId: accId,
+        deltaPaisa: -netDelta,
+        movementType: 'contact_ledger_deleted',
+        referenceModule: 'contacts_ledger',
+        referenceId: ledger.id,
+        occurredAt: getDhakaNowIso(),
+        description: `পাওনা/দেনা খতিয়ান বাতিল (${ledger.personName})`,
+      });
+    }
+  }
+
+  await writeAuditLog(actor, 'DELETE_CONTACT_LEDGER', 'loans', ledger.id, `খতিয়ান বাতিল: ${ledger.personName}`);
+  emitLedgerChanged();
+}
+
 // ---------- SPECIAL EXPENSES (SECTION 12) ----------
 
 export async function recordSpecialExpense(
@@ -2000,6 +2484,39 @@ export async function recordSpecialExpense(
   await writeAuditLog(actor, 'SPECIAL_EXPENSE', 'special_expenses', expId, `বিশেষ খরচ: ${input.title}`);
   emitLedgerChanged();
   return expId;
+}
+
+export async function deleteSpecialExpense(
+  actor: ActorContext,
+  expense: SpecialExpense
+): Promise<void> {
+  const sb = requireSupabase();
+  const { error: delErr } = await sb
+    .from('special_expenses')
+    .delete()
+    .eq('id', expense.id)
+    .eq('owner_id', actor.ownerId);
+  throwIfError(delErr, 'deleteSpecialExpense');
+
+  await applyAccountDelta({
+    ownerId: actor.ownerId,
+    accountId: expense.accountId,
+    deltaPaisa: expense.amountPaisa,
+    movementType: 'special_expense_deleted',
+    referenceModule: 'special_expenses',
+    referenceId: expense.id,
+    occurredAt: getDhakaNowIso(),
+    description: `ভুল বিশেষ খরচ বাতিল: ${expense.title}`,
+  });
+
+  await writeAuditLog(
+    actor,
+    'DELETE_SPECIAL_EXPENSE',
+    'special_expenses',
+    expense.id,
+    `বিশেষ খরচ বাতিল: ${expense.title}`
+  );
+  emitLedgerChanged();
 }
 
 // ---------- SUPER ADMIN USER & PERMISSION MANAGEMENT (SECTION 16) ----------
