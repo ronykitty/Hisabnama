@@ -1,0 +1,640 @@
+import React, { useMemo, useState } from 'react';
+import { ArrowLeftRight, CheckCircle2, Lock, RefreshCw } from 'lucide-react';
+import { useHisab } from '../context/HisabContext.tsx';
+import {
+  bdtToPaisa,
+  computeAccountReconciliation,
+  formatBDT,
+  formatDateBn,
+  formatMonthLabelBn,
+  getDhakaNowIso,
+} from '../lib/money.ts';
+import {
+  adjustAccountBalance,
+  closeMonthSnapshot,
+  completePendingCashExchange,
+  createFinancialAccount,
+  recordCashExchange,
+  transferBetweenAccounts,
+} from '../lib/ledgerService.ts';
+import type { AccountType } from '../types/accounting.ts';
+
+export function AccountsExchangeView({ initialTab = 'accounts' }: { initialTab?: 'accounts' | 'exchange' }) {
+  const {
+    firebaseUser,
+    profile,
+    accounts,
+    movements,
+    monthlyClosings,
+    cashExchanges,
+    summaries,
+    selectedMonthKey,
+    useBengaliDigits,
+    canView,
+    canAdd,
+  } = useHisab();
+
+  const [tab, setTab] = useState<'accounts' | 'exchange'>(initialTab);
+
+  // New Account
+  const [accName, setAccName] = useState('');
+  const [accType, setAccType] = useState<AccountType>('bank');
+  const [bankName, setBankName] = useState('');
+  const [accOpening, setAccOpening] = useState('0');
+
+  // Transfer
+  const [fromId, setFromId] = useState('');
+  const [toId, setToId] = useState('');
+  const [trfAmount, setTrfAmount] = useState('');
+  const [trfNotes, setTrfNotes] = useState('');
+
+  // Adjustment
+  const [adjAccId, setAdjAccId] = useState('');
+  const [adjDir, setAdjDir] = useState<'credit' | 'debit'>('credit');
+  const [adjAmount, setAdjAmount] = useState('');
+  const [adjNotes, setAdjNotes] = useState('');
+
+  // Cash Exchange
+  const [personName, setPersonName] = useState('ভাবি (Bhabhi)');
+  const [srcAccId, setSrcAccId] = useState('');
+  const [dstAccId, setDstAccId] = useState('');
+  const [exAmount, setExAmount] = useState('');
+  const [exStatus, setExStatus] = useState<'COMPLETED' | 'PENDING'>('COMPLETED');
+  const [exRef, setExRef] = useState('');
+  const [exNotes, setExNotes] = useState('');
+  const [exDate, setExDate] = useState(() => getDhakaNowIso().slice(0, 16));
+
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  const actor = firebaseUser && profile ? {
+    uid: firebaseUser.uid,
+    email: profile.email,
+    ownerId: profile.workspaceOwnerUid,
+  } : null;
+
+  const sortedExchanges = useMemo(
+    () => [...cashExchanges].sort((a, b) => b.occurredAt.localeCompare(a.occurredAt)),
+    [cashExchanges]
+  );
+
+  const sortedMovements = useMemo(
+    () => [...movements].sort((a, b) => b.occurredAt.localeCompare(a.occurredAt)).slice(0, 30),
+    [movements]
+  );
+
+  const handleCreateAccount = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!actor) return;
+    setError('');
+    setBusy(true);
+    try {
+      await createFinancialAccount(actor, {
+        name: accName,
+        accountType: accType,
+        bankName,
+        openingBalancePaisa: bdtToPaisa(accOpening || 0),
+      });
+      setAccName('');
+      setBankName('');
+      setAccOpening('0');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'অ্যাকাউন্ট তৈরি ব্যর্থ।');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleTransfer = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!actor) return;
+    setError('');
+    setBusy(true);
+    try {
+      await transferBetweenAccounts(actor, {
+        fromAccountId: fromId || accounts[0]?.id || '',
+        toAccountId: toId || accounts[1]?.id || '',
+        amountPaisa: bdtToPaisa(trfAmount),
+        occurredAt: getDhakaNowIso(),
+        notes: trfNotes,
+      });
+      setTrfAmount('');
+      setTrfNotes('');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'ট্রান্সফার ব্যর্থ।');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleAdjust = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!actor) return;
+    setError('');
+    setBusy(true);
+    try {
+      await adjustAccountBalance(actor, {
+        accountId: adjAccId || accounts[0]?.id || '',
+        direction: adjDir,
+        amountPaisa: bdtToPaisa(adjAmount),
+        occurredAt: getDhakaNowIso(),
+        notes: adjNotes || 'সমন্বয়',
+      });
+      setAdjAmount('');
+      setAdjNotes('');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'সমন্বয় ব্যর্থ।');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleMonthClose = async () => {
+    if (!actor) return;
+    setBusy(true);
+    try {
+      await closeMonthSnapshot(actor, {
+        monthKey: selectedMonthKey,
+        accounts,
+        totalPersonalAssetsPaisa: summaries.totalPersonalAssetsPaisa,
+        totalCustodialPaisa: summaries.custodialBalancePaisa,
+        notes: 'মাসিক ক্লোজিং স্ন্যাপশট',
+      });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRecordExchange = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!actor) return;
+    setError('');
+    setBusy(true);
+    try {
+      const bkashDefault = accounts.find((a) => a.accountType === 'bkash')?.id ?? accounts[0]?.id ?? '';
+      const cashDefault = accounts.find((a) => a.accountType === 'cash')?.id ?? accounts[1]?.id ?? '';
+      await recordCashExchange(actor, {
+        personName,
+        sourceAccountId: srcAccId || bkashDefault,
+        destinationAccountId: dstAccId || cashDefault,
+        amountPaisa: bdtToPaisa(exAmount),
+        occurredAt: exDate.length === 16 ? `${exDate}:00+06:00` : exDate,
+        status: exStatus,
+        reference: exRef,
+        notes: exNotes,
+      });
+      setExAmount('');
+      setExRef('');
+      setExNotes('');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'এক্সচেঞ্জ ব্যর্থ।');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const getAccountName = (id: string) => accounts.find((a) => a.id === id)?.name ?? 'অ্যাকাউন্ট';
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-bold">ব্যাংক, ক্যাশ, এমএফএস ও ক্যাশ এক্সচেঞ্জ</h1>
+          <p className="text-sm text-stone-500 dark:text-stone-400">
+            অ্যাটমিক ট্রান্সফার, রিকনসিলিয়েশন, মাসিক ক্লোজিং এবং ভাবি-সাকিনা অভ্যন্তরীণ বিনিময়
+          </p>
+        </div>
+
+        <div className="flex items-center gap-1 p-1 bg-stone-200/70 dark:bg-[#10211C] rounded-xl w-fit">
+          {canView('accounts') && (
+            <button
+              onClick={() => setTab('accounts')}
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap ${
+                tab === 'accounts' ? 'bg-[#0B5D4B] text-white' : 'text-stone-600 dark:text-stone-300'
+              }`}
+            >
+              অ্যাকাউন্ট ও ট্রান্সফার
+            </button>
+          )}
+          {canView('cash_exchange') && (
+            <button
+              onClick={() => setTab('exchange')}
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap ${
+                tab === 'exchange' ? 'bg-[#0B5D4B] text-white' : 'text-stone-600 dark:text-stone-300'
+              }`}
+            >
+              ভাবি ও সাকিনা এক্সচেঞ্জ
+            </button>
+          )}
+        </div>
+      </div>
+
+      {error && (
+        <div className="p-3 rounded-xl bg-red-50 dark:bg-red-950/40 text-xs text-red-700 dark:text-red-300">
+          {error}
+        </div>
+      )}
+
+      {tab === 'accounts' && canView('accounts') && (
+        <div className="space-y-6">
+          {/* Account Cards + Reconciliation Check */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+            {accounts.map((acc) => {
+              const rec = computeAccountReconciliation(acc, movements);
+              return (
+                <div
+                  key={acc.id}
+                  className="bg-white dark:bg-[#10211C] border border-stone-200 dark:border-[#1E3A32] rounded-2xl p-5 space-y-2"
+                >
+                  <div className="flex items-center justify-between text-xs text-stone-500">
+                    <span className="uppercase tracking-wider">{acc.accountType}</span>
+                    {rec.isReconciled ? (
+                      <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400 font-semibold">
+                        <CheckCircle2 className="w-3.5 h-3.5" /> Reconciled
+                      </span>
+                    ) : (
+                      <span className="text-amber-700 font-semibold">Mismatch</span>
+                    )}
+                  </div>
+                  <div className="font-bold text-base">{acc.name}</div>
+                  <div className="text-2xl font-bold font-numeric text-[#0B5D4B] dark:text-emerald-400">
+                    {formatBDT(acc.currentBalancePaisa, useBengaliDigits)}
+                  </div>
+                  <div className="text-xs text-stone-500 flex justify-between pt-1 border-t border-stone-100 dark:border-[#1E3A32]">
+                    <span>প্রারম্ভিক: {formatBDT(acc.openingBalancePaisa, useBengaliDigits)}</span>
+                    <span>মুভমেন্ট: {rec.movementCount}</span>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          {canAdd('accounts') && (
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+              {/* Transfer */}
+              <form
+                onSubmit={handleTransfer}
+                className="bg-white dark:bg-[#10211C] border border-stone-200 dark:border-[#1E3A32] rounded-2xl p-5 space-y-3"
+              >
+                <h3 className="text-sm font-bold flex items-center gap-2">
+                  <ArrowLeftRight className="w-4 h-4 text-[#0B5D4B]" />
+                  অ্যাকাউন্ট ট্রান্সফার (আয়-ব্যয় প্রভাবহীন)
+                </h3>
+                <select
+                  value={fromId || accounts[0]?.id || ''}
+                  onChange={(e) => setFromId(e.target.value)}
+                  className="w-full px-3 py-2 rounded-lg border border-stone-200 dark:border-[#1E3A32] bg-stone-50 dark:bg-[#0B1411] text-xs"
+                >
+                  {accounts.map((a) => (
+                    <option key={a.id} value={a.id}>
+                      উৎস: {a.name}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  value={toId || accounts[1]?.id || ''}
+                  onChange={(e) => setToId(e.target.value)}
+                  className="w-full px-3 py-2 rounded-lg border border-stone-200 dark:border-[#1E3A32] bg-stone-50 dark:bg-[#0B1411] text-xs"
+                >
+                  {accounts.map((a) => (
+                    <option key={a.id} value={a.id}>
+                      গন্তব্য: {a.name}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0.01"
+                  required
+                  value={trfAmount}
+                  onChange={(e) => setTrfAmount(e.target.value)}
+                  placeholder="পরিমাণ ৳"
+                  className="w-full px-3 py-2 rounded-lg border border-stone-200 dark:border-[#1E3A32] bg-stone-50 dark:bg-[#0B1411] text-sm font-numeric"
+                />
+                <input
+                  type="text"
+                  value={trfNotes}
+                  onChange={(e) => setTrfNotes(e.target.value)}
+                  placeholder="নোট (যেমন: ব্যাংক থেকে বিকাশ ক্যাশ-ইন)"
+                  className="w-full px-3 py-2 rounded-lg border border-stone-200 dark:border-[#1E3A32] bg-stone-50 dark:bg-[#0B1411] text-xs"
+                />
+                <button
+                  type="submit"
+                  disabled={busy}
+                  className="w-full py-2 rounded-xl bg-[#0B5D4B] text-white text-xs font-semibold"
+                >
+                  ট্রান্সফার সম্পন্ন করুন
+                </button>
+              </form>
+
+              {/* Balance Adjustment */}
+              <form
+                onSubmit={handleAdjust}
+                className="bg-white dark:bg-[#10211C] border border-stone-200 dark:border-[#1E3A32] rounded-2xl p-5 space-y-3"
+              >
+                <h3 className="text-sm font-bold flex items-center gap-2">
+                  <RefreshCw className="w-4 h-4 text-[#0B5D4B]" />
+                  অ্যাকাউন্ট ব্যালেন্স সমন্বয়
+                </h3>
+                <select
+                  value={adjAccId || accounts[0]?.id || ''}
+                  onChange={(e) => setAdjAccId(e.target.value)}
+                  className="w-full px-3 py-2 rounded-lg border border-stone-200 dark:border-[#1E3A32] bg-stone-50 dark:bg-[#0B1411] text-xs"
+                >
+                  {accounts.map((a) => (
+                    <option key={a.id} value={a.id}>
+                      {a.name}
+                    </option>
+                  ))}
+                </select>
+                <div className="grid grid-cols-2 gap-2">
+                  <select
+                    value={adjDir}
+                    onChange={(e) => setAdjDir(e.target.value as 'credit' | 'debit')}
+                    className="px-2.5 py-2 rounded-lg border border-stone-200 dark:border-[#1E3A32] bg-stone-50 dark:bg-[#0B1411] text-xs"
+                  >
+                    <option value="credit">যোগ (+ Credit)</option>
+                    <option value="debit">বিয়োগ (- Debit)</option>
+                  </select>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0.01"
+                    required
+                    value={adjAmount}
+                    onChange={(e) => setAdjAmount(e.target.value)}
+                    placeholder="পরিমাণ ৳"
+                    className="px-2.5 py-2 rounded-lg border border-stone-200 dark:border-[#1E3A32] bg-stone-50 dark:bg-[#0B1411] text-xs font-numeric"
+                  />
+                </div>
+                <input
+                  type="text"
+                  required
+                  value={adjNotes}
+                  onChange={(e) => setAdjNotes(e.target.value)}
+                  placeholder="কারণ (যেমন: প্রারম্ভিক জমা)"
+                  className="w-full px-3 py-2 rounded-lg border border-stone-200 dark:border-[#1E3A32] bg-stone-50 dark:bg-[#0B1411] text-xs"
+                />
+                <button
+                  type="submit"
+                  disabled={busy}
+                  className="w-full py-2 rounded-xl border border-[#0B5D4B] text-[#0B5D4B] dark:text-emerald-400 text-xs font-semibold"
+                >
+                  সমন্বয় সংরক্ষণ করুন
+                </button>
+              </form>
+
+              {/* New Custom Account + Month Closing */}
+              <div className="bg-white dark:bg-[#10211C] border border-stone-200 dark:border-[#1E3A32] rounded-2xl p-5 space-y-4">
+                <form onSubmit={handleCreateAccount} className="space-y-2.5">
+                  <h3 className="text-sm font-bold">নতুন ব্যাংক / কাস্টম অ্যাকাউন্ট</h3>
+                  <input
+                    type="text"
+                    required
+                    value={accName}
+                    onChange={(e) => setAccName(e.target.value)}
+                    placeholder="অ্যাকাউন্টের নাম (যেমন: BRAC Bank)"
+                    className="w-full px-3 py-2 rounded-lg border border-stone-200 dark:border-[#1E3A32] bg-stone-50 dark:bg-[#0B1411] text-xs"
+                  />
+                  <div className="grid grid-cols-2 gap-2">
+                    <select
+                      value={accType}
+                      onChange={(e) => setAccType(e.target.value as AccountType)}
+                      className="px-2.5 py-2 rounded-lg border border-stone-200 dark:border-[#1E3A32] bg-stone-50 dark:bg-[#0B1411] text-xs"
+                    >
+                      <option value="bank">Bank</option>
+                      <option value="cash">Cash</option>
+                      <option value="bkash">bKash</option>
+                      <option value="nagad">Nagad</option>
+                      <option value="rocket">Rocket</option>
+                      <option value="custom">Custom</option>
+                    </select>
+                    <input
+                      type="number"
+                      step="0.01"
+                      value={accOpening}
+                      onChange={(e) => setAccOpening(e.target.value)}
+                      placeholder="প্রারম্ভিক ৳"
+                      className="px-2.5 py-2 rounded-lg border border-stone-200 dark:border-[#1E3A32] bg-stone-50 dark:bg-[#0B1411] text-xs font-numeric"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={busy}
+                    className="w-full py-2 rounded-xl bg-stone-900 dark:bg-emerald-700 text-white text-xs font-semibold"
+                  >
+                    অ্যাকাউন্ট যোগ করুন
+                  </button>
+                </form>
+
+                <div className="pt-3 border-t border-stone-100 dark:border-[#1E3A32] space-y-2">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-semibold">মাস সমাপ্তি (Month Closing)</span>
+                    <span className="text-stone-500">{formatMonthLabelBn(selectedMonthKey)}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleMonthClose}
+                    disabled={busy}
+                    className="w-full py-2 rounded-xl border border-stone-300 dark:border-[#1E3A32] text-xs font-semibold inline-flex items-center justify-center gap-1.5"
+                  >
+                    <Lock className="w-3.5 h-3.5" /> {formatMonthLabelBn(selectedMonthKey)} ক্লোজিং স্ন্যাপশট সংরক্ষণ
+                  </button>
+                  {monthlyClosings.length > 0 && (
+                    <div className="text-xs text-stone-500">
+                      সর্বশেষ ক্লোজিং: {monthlyClosings[monthlyClosings.length - 1].monthKey}
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Recent Account Movements */}
+          <div className="bg-white dark:bg-[#10211C] border border-stone-200 dark:border-[#1E3A32] rounded-2xl p-5 space-y-3">
+            <h3 className="text-sm font-bold">সাম্প্রতিক অ্যাকাউন্ট মুভমেন্ট ও অডিট ট্রেইল</h3>
+            {sortedMovements.length === 0 ? (
+              <p className="text-xs text-stone-400 py-4">কোনো অ্যাকাউন্ট মুভমেন্ট নেই।</p>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="border-b border-stone-200 dark:border-[#1E3A32] text-stone-500">
+                      <th className="py-2">তারিখ</th>
+                      <th className="py-2">অ্যাকাউন্ট</th>
+                      <th className="py-2">বিবরণ</th>
+                      <th className="py-2 text-right">পরিমাণ</th>
+                      <th className="py-2 text-right">পরবর্তী স্থিতি</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-stone-100 dark:divide-[#182E27]">
+                    {sortedMovements.map((m) => (
+                      <tr key={m.id}>
+                        <td className="py-2 text-stone-500">{formatDateBn(m.occurredAt)}</td>
+                        <td className="py-2 font-semibold">{getAccountName(m.accountId)}</td>
+                        <td className="py-2">{m.description}</td>
+                        <td
+                          className={`py-2 text-right font-numeric font-bold ${
+                            m.direction === 'credit'
+                              ? 'text-emerald-700 dark:text-emerald-400'
+                              : 'text-rose-700 dark:text-rose-400'
+                          }`}
+                        >
+                          {m.direction === 'credit' ? '+' : '-'}
+                          {formatBDT(m.amountPaisa, useBengaliDigits)}
+                        </td>
+                        <td className="py-2 text-right font-numeric">
+                          {formatBDT(m.balanceAfterPaisa, useBengaliDigits)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {tab === 'exchange' && canView('cash_exchange') && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+          {canAdd('cash_exchange') && (
+            <form
+              onSubmit={handleRecordExchange}
+              className="lg:col-span-4 bg-white dark:bg-[#10211C] border border-stone-200 dark:border-[#1E3A32] rounded-2xl p-5 space-y-3 h-fit"
+            >
+              <h2 className="text-sm font-bold">ভাবি ও সাকিনা ক্যাশ এক্সচেঞ্জ</h2>
+              <p className="text-xs text-stone-500">
+                উদাহরণ: বিকাশে +৳৫,০০০ প্রাপ্ত এবং নগদ -৳৫,০০০ প্রদান। এটি আয় বা ব্যয় নয়।
+              </p>
+              <input
+                type="text"
+                required
+                value={personName}
+                onChange={(e) => setPersonName(e.target.value)}
+                placeholder="ব্যক্তির নাম (ভাবি / সাকিনা)"
+                className="w-full px-3 py-2 rounded-lg border border-stone-200 dark:border-[#1E3A32] bg-stone-50 dark:bg-[#0B1411] text-sm"
+              />
+              <div>
+                <label className="block text-xs text-stone-500 mb-1">যে অ্যাকাউন্টে টাকা এসেছে (+ Credit)</label>
+                <select
+                  value={srcAccId || accounts.find((a) => a.accountType === 'bkash')?.id || accounts[0]?.id || ''}
+                  onChange={(e) => setSrcAccId(e.target.value)}
+                  className="w-full px-3 py-2 rounded-lg border border-stone-200 dark:border-[#1E3A32] bg-stone-50 dark:bg-[#0B1411] text-xs"
+                >
+                  {accounts.map((a) => (
+                    <option key={a.id} value={a.id}>
+                      {a.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs text-stone-500 mb-1">যে অ্যাকাউন্ট থেকে নগদ দিয়েছেন (- Debit)</label>
+                <select
+                  value={dstAccId || accounts.find((a) => a.accountType === 'cash')?.id || accounts[1]?.id || ''}
+                  onChange={(e) => setDstAccId(e.target.value)}
+                  className="w-full px-3 py-2 rounded-lg border border-stone-200 dark:border-[#1E3A32] bg-stone-50 dark:bg-[#0B1411] text-xs"
+                >
+                  {accounts.map((a) => (
+                    <option key={a.id} value={a.id}>
+                      {a.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <input
+                type="number"
+                step="0.01"
+                min="0.01"
+                required
+                value={exAmount}
+                onChange={(e) => setExAmount(e.target.value)}
+                placeholder="পরিমাণ (BDT ৳)"
+                className="w-full px-3 py-2 rounded-lg border border-stone-200 dark:border-[#1E3A32] bg-stone-50 dark:bg-[#0B1411] text-sm font-numeric"
+              />
+              <div className="grid grid-cols-2 gap-2">
+                <select
+                  value={exStatus}
+                  onChange={(e) => setExStatus(e.target.value as 'COMPLETED' | 'PENDING')}
+                  className="px-2.5 py-2 rounded-lg border border-stone-200 dark:border-[#1E3A32] bg-stone-50 dark:bg-[#0B1411] text-xs"
+                >
+                  <option value="COMPLETED">সম্পন্ন (Completed)</option>
+                  <option value="PENDING">বকেয়া (Pending)</option>
+                </select>
+                <input
+                  type="text"
+                  value={exRef}
+                  onChange={(e) => setExRef(e.target.value)}
+                  placeholder="রেফারেন্স"
+                  className="px-2.5 py-2 rounded-lg border border-stone-200 dark:border-[#1E3A32] bg-stone-50 dark:bg-[#0B1411] text-xs"
+                />
+              </div>
+              <input
+                type="datetime-local"
+                value={exDate}
+                onChange={(e) => setExDate(e.target.value)}
+                className="w-full px-3 py-2 rounded-lg border border-stone-200 dark:border-[#1E3A32] bg-stone-50 dark:bg-[#0B1411] text-xs"
+              />
+              <input
+                type="text"
+                value={exNotes}
+                onChange={(e) => setExNotes(e.target.value)}
+                placeholder="নোট"
+                className="w-full px-3 py-2 rounded-lg border border-stone-200 dark:border-[#1E3A32] bg-stone-50 dark:bg-[#0B1411] text-xs"
+              />
+              <button
+                type="submit"
+                disabled={busy}
+                className="w-full py-2.5 rounded-xl bg-[#0B5D4B] text-white text-sm font-semibold"
+              >
+                এক্সচেঞ্জ সংরক্ষণ
+              </button>
+            </form>
+          )}
+
+          <div className={`${canAdd('cash_exchange') ? 'lg:col-span-8' : 'lg:col-span-12'} bg-white dark:bg-[#10211C] border border-stone-200 dark:border-[#1E3A32] rounded-2xl p-5 space-y-3`}>
+            <h3 className="text-sm font-bold">ক্যাশ এক্সচেঞ্জ ইতিহাস</h3>
+            {sortedExchanges.length === 0 ? (
+              <p className="text-xs text-stone-400 py-8 text-center">কোনো ক্যাশ এক্সচেঞ্জ রেকর্ড নেই।</p>
+            ) : (
+              <div className="divide-y divide-stone-100 dark:divide-[#182E27] text-xs sm:text-sm">
+                {sortedExchanges.map((ex) => (
+                  <div key={ex.id} className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <div>
+                      <div className="font-bold">
+                        {ex.personName} · {formatDateBn(ex.occurredAt)}
+                      </div>
+                      <div className="text-xs text-stone-500">
+                        +{getAccountName(ex.sourceAccountId)} / -{getAccountName(ex.destinationAccountId)}
+                        {ex.reference ? ` · রেফ: ${ex.reference}` : ''}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-3">
+                      <span className="font-numeric font-bold text-[#0B5D4B] dark:text-emerald-400">
+                        {formatBDT(ex.amountPaisa, useBengaliDigits)}
+                      </span>
+                      {ex.status === 'COMPLETED' ? (
+                        <span className="text-xs font-semibold text-emerald-700 dark:text-emerald-400">
+                          COMPLETED
+                        </span>
+                      ) : (
+                        <button
+                          onClick={() => actor && completePendingCashExchange(actor, ex)}
+                          className="px-2.5 py-1 rounded-lg bg-amber-600 text-white text-xs font-semibold"
+                        >
+                          নিষ্পত্তি করুন
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

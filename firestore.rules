@@ -1,0 +1,544 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 1. Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Core Primitives
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isStr(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isEmailListValid(arr) {
+      return arr is list && arr.size() <= 10 && (arr.size() == 0 || (arr[0] is string && arr[0].size() <= 254));
+    }
+
+    function isSuperAdminEmail() {
+      return isSignedIn() && request.auth.token.email == 'calyxordusk@gmail.com';
+    }
+
+    function isSuperAdmin() {
+      return isSuperAdminEmail() || (isSignedIn() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+    }
+
+    function isOwner(data) {
+      return isSignedIn() && data.ownerId == request.auth.uid;
+    }
+
+    // Cost-optimized list/read checks (Zero get()/exists() calls)
+    function canViewRecord(data) {
+      return isSignedIn() && (
+        data.ownerId == request.auth.uid ||
+        request.auth.token.email == 'calyxordusk@gmail.com' ||
+        (request.auth.token.email is string && request.auth.token.email in data.viewerEmails)
+      );
+    }
+
+    function canEditRecord(data) {
+      return isSignedIn() && (
+        data.ownerId == request.auth.uid ||
+        request.auth.token.email == 'calyxordusk@gmail.com' ||
+        (request.auth.token.email is string && request.auth.token.email in data.editorEmails)
+      );
+    }
+
+    function isWorkspaceOperator(ownerUid) {
+      return isSignedIn() && (
+        ownerUid == request.auth.uid ||
+        isSuperAdmin() ||
+        (request.auth.token.email is string && exists(/databases/$(database)/documents/workspace_members/$(ownerUid + '__' + request.auth.token.email)))
+      );
+    }
+
+    // Validation Blueprints
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'role', 'workspaceOwnerUid', 'isActive', 'permissions', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'role', 'workspaceOwnerUid', 'isActive', 'permissions', 'createdAt', 'updatedAt'])
+        && isStr(data.uid, 1, 128)
+        && isStr(data.email, 3, 254)
+        && isStr(data.displayName, 1, 120)
+        && data.role in ['super_admin', 'family_viewer', 'market_viewer', 'entry_operator', 'custom']
+        && isStr(data.workspaceOwnerUid, 1, 128)
+        && data.isActive is bool
+        && data.permissions is map;
+    }
+
+    function isValidWorkspaceMember(data) {
+      return data.keys().hasAll(['ownerId', 'username', 'email', 'role', 'isActive', 'permissions', 'viewerEmails', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'username', 'email', 'role', 'isActive', 'permissions', 'viewerEmails', 'createdAt', 'updatedAt'])
+        && isStr(data.ownerId, 1, 128)
+        && isStr(data.username, 1, 80)
+        && isStr(data.email, 3, 254)
+        && data.role in ['super_admin', 'family_viewer', 'market_viewer', 'entry_operator', 'custom']
+        && data.isActive is bool
+        && data.permissions is map
+        && isEmailListValid(data.viewerEmails);
+    }
+
+    function isValidFinancialAccount(data) {
+      return data.keys().hasAll(['ownerId', 'name', 'accountType', 'openingBalancePaisa', 'currentBalancePaisa', 'isActive', 'viewerEmails', 'editorEmails', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'name', 'accountType', 'bankName', 'accountNumberMasked', 'openingBalancePaisa', 'currentBalancePaisa', 'isActive', 'viewerEmails', 'editorEmails', 'createdAt', 'updatedAt'])
+        && isStr(data.ownerId, 1, 128)
+        && isStr(data.name, 1, 120)
+        && data.accountType in ['cash', 'bkash', 'nagad', 'rocket', 'bank', 'custom']
+        && (!('bankName' in data) || isStr(data.bankName, 0, 120))
+        && (!('accountNumberMasked' in data) || isStr(data.accountNumberMasked, 0, 40))
+        && data.openingBalancePaisa is int
+        && data.currentBalancePaisa is int
+        && data.isActive is bool
+        && isEmailListValid(data.viewerEmails)
+        && isEmailListValid(data.editorEmails);
+    }
+
+    function isValidAccountMovement(data) {
+      return data.keys().hasAll(['ownerId', 'accountId', 'movementType', 'direction', 'amountPaisa', 'balanceAfterPaisa', 'referenceModule', 'referenceId', 'occurredAt', 'description', 'viewerEmails', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'accountId', 'movementType', 'direction', 'amountPaisa', 'balanceAfterPaisa', 'referenceModule', 'referenceId', 'occurredAt', 'description', 'viewerEmails', 'createdAt'])
+        && isStr(data.ownerId, 1, 128)
+        && isValidId(data.accountId)
+        && isStr(data.movementType, 1, 60)
+        && data.direction in ['credit', 'debit']
+        && data.amountPaisa is int && data.amountPaisa >= 0
+        && data.balanceAfterPaisa is int
+        && isStr(data.referenceModule, 1, 60)
+        && isStr(data.referenceId, 1, 128)
+        && isStr(data.occurredAt, 4, 40)
+        && isStr(data.description, 0, 300)
+        && isEmailListValid(data.viewerEmails);
+    }
+
+    function isValidAccountTransfer(data) {
+      return data.keys().hasAll(['ownerId', 'fromAccountId', 'toAccountId', 'amountPaisa', 'transferType', 'occurredAt', 'idempotencyKey', 'viewerEmails', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'fromAccountId', 'toAccountId', 'amountPaisa', 'transferType', 'occurredAt', 'notes', 'idempotencyKey', 'viewerEmails', 'createdAt'])
+        && isStr(data.ownerId, 1, 128)
+        && isValidId(data.fromAccountId)
+        && isValidId(data.toAccountId)
+        && data.amountPaisa is int && data.amountPaisa > 0
+        && data.transferType in ['transfer', 'adjustment']
+        && isStr(data.occurredAt, 4, 40)
+        && (!('notes' in data) || isStr(data.notes, 0, 400))
+        && isStr(data.idempotencyKey, 1, 128)
+        && isEmailListValid(data.viewerEmails);
+    }
+
+    function isValidMonthlyClosing(data) {
+      return data.keys().hasAll(['ownerId', 'monthKey', 'totalPersonalAssetsPaisa', 'totalCustodialPaisa', 'accountSnapshots', 'viewerEmails', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'monthKey', 'totalPersonalAssetsPaisa', 'totalCustodialPaisa', 'accountSnapshots', 'notes', 'viewerEmails', 'createdAt'])
+        && isStr(data.ownerId, 1, 128)
+        && isStr(data.monthKey, 7, 10)
+        && data.totalPersonalAssetsPaisa is int
+        && data.totalCustodialPaisa is int
+        && data.accountSnapshots is list && data.accountSnapshots.size() <= 50 && (data.accountSnapshots.size() == 0 || data.accountSnapshots[0] is map)
+        && (!('notes' in data) || isStr(data.notes, 0, 400))
+        && isEmailListValid(data.viewerEmails);
+    }
+
+    function isValidCategory(data) {
+      return data.keys().hasAll(['ownerId', 'kind', 'name', 'nameBn', 'isSystem', 'isActive', 'viewerEmails', 'editorEmails', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'kind', 'name', 'nameBn', 'parentId', 'isSystem', 'isActive', 'viewerEmails', 'editorEmails', 'createdAt'])
+        && isStr(data.ownerId, 1, 128)
+        && data.kind in ['expense', 'income']
+        && isStr(data.name, 1, 120)
+        && isStr(data.nameBn, 1, 120)
+        && (!('parentId' in data) || isStr(data.parentId, 0, 128))
+        && data.isSystem is bool
+        && data.isActive is bool
+        && isEmailListValid(data.viewerEmails)
+        && isEmailListValid(data.editorEmails);
+    }
+
+    function isValidPersonalTransaction(data) {
+      return data.keys().hasAll(['ownerId', 'type', 'amountPaisa', 'occurredAt', 'monthKey', 'categoryId', 'categoryName', 'accountId', 'description', 'isReversal', 'idempotencyKey', 'viewerEmails', 'editorEmails', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'type', 'amountPaisa', 'occurredAt', 'monthKey', 'categoryId', 'categoryName', 'subcategoryId', 'subcategoryName', 'accountId', 'description', 'sourceOrPayer', 'location', 'beneficiary', 'attachmentName', 'tripId', 'linkedDirectFundId', 'isReversal', 'reversesTransactionId', 'idempotencyKey', 'viewerEmails', 'editorEmails', 'createdAt'])
+        && isStr(data.ownerId, 1, 128)
+        && data.type in ['income', 'expense']
+        && data.amountPaisa is int && data.amountPaisa > 0
+        && isStr(data.occurredAt, 4, 40)
+        && isStr(data.monthKey, 7, 10)
+        && isStr(data.categoryId, 1, 128)
+        && isStr(data.categoryName, 1, 120)
+        && (!('subcategoryId' in data) || isStr(data.subcategoryId, 0, 128))
+        && (!('subcategoryName' in data) || isStr(data.subcategoryName, 0, 120))
+        && isValidId(data.accountId)
+        && isStr(data.description, 0, 400)
+        && (!('sourceOrPayer' in data) || isStr(data.sourceOrPayer, 0, 160))
+        && (!('location' in data) || isStr(data.location, 0, 160))
+        && (!('beneficiary' in data) || isStr(data.beneficiary, 0, 160))
+        && (!('attachmentName' in data) || isStr(data.attachmentName, 0, 200))
+        && (!('tripId' in data) || isStr(data.tripId, 0, 128))
+        && (!('linkedDirectFundId' in data) || isStr(data.linkedDirectFundId, 0, 128))
+        && data.isReversal is bool
+        && (!('reversesTransactionId' in data) || isStr(data.reversesTransactionId, 0, 128))
+        && isStr(data.idempotencyKey, 1, 128)
+        && isEmailListValid(data.viewerEmails)
+        && isEmailListValid(data.editorEmails);
+    }
+
+    function isValidTrip(data) {
+      return data.keys().hasAll(['ownerId', 'name', 'destination', 'country', 'city', 'startDate', 'endDate', 'transportType', 'totalExpensePaisa', 'viewerEmails', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'name', 'destination', 'country', 'city', 'startDate', 'endDate', 'transportType', 'totalExpensePaisa', 'notes', 'viewerEmails', 'createdAt', 'updatedAt'])
+        && isStr(data.ownerId, 1, 128)
+        && isStr(data.name, 1, 160)
+        && isStr(data.destination, 1, 160)
+        && isStr(data.country, 1, 100)
+        && isStr(data.city, 1, 100)
+        && isStr(data.startDate, 4, 20)
+        && isStr(data.endDate, 4, 20)
+        && isStr(data.transportType, 1, 60)
+        && data.totalExpensePaisa is int && data.totalExpensePaisa >= 0
+        && (!('notes' in data) || isStr(data.notes, 0, 400))
+        && isEmailListValid(data.viewerEmails);
+    }
+
+    function isValidTripExpense(data) {
+      return data.keys().hasAll(['ownerId', 'tripId', 'category', 'amountPaisa', 'accountId', 'occurredAt', 'description', 'viewerEmails', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'tripId', 'category', 'amountPaisa', 'accountId', 'occurredAt', 'description', 'linkedPersonalTxId', 'viewerEmails', 'createdAt'])
+        && isStr(data.ownerId, 1, 128)
+        && isValidId(data.tripId)
+        && data.category in ['Accommodation', 'Food', 'Tickets', 'Local Transportation', 'Sightseeing', 'Other']
+        && data.amountPaisa is int && data.amountPaisa > 0
+        && isValidId(data.accountId)
+        && isStr(data.occurredAt, 4, 40)
+        && isStr(data.description, 0, 300)
+        && (!('linkedPersonalTxId' in data) || isStr(data.linkedPersonalTxId, 0, 128))
+        && isEmailListValid(data.viewerEmails);
+    }
+
+    function isValidGroceryProduct(data) {
+      return data.keys().hasAll(['ownerId', 'name', 'nameBn', 'parentCategory', 'defaultUnit', 'isActive', 'isCustom', 'viewerEmails', 'editorEmails', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'name', 'nameBn', 'parentCategory', 'defaultUnit', 'defaultUnitPricePaisa', 'isActive', 'isCustom', 'viewerEmails', 'editorEmails', 'createdAt', 'updatedAt'])
+        && isStr(data.ownerId, 1, 128)
+        && isStr(data.name, 1, 140)
+        && isStr(data.nameBn, 1, 140)
+        && isStr(data.parentCategory, 1, 100)
+        && isStr(data.defaultUnit, 1, 40)
+        && (!('defaultUnitPricePaisa' in data) || (data.defaultUnitPricePaisa is int && data.defaultUnitPricePaisa >= 0))
+        && data.isActive is bool
+        && data.isCustom is bool
+        && isEmailListValid(data.viewerEmails)
+        && isEmailListValid(data.editorEmails);
+    }
+
+    function isValidGroceryPurchase(data) {
+      return data.keys().hasAll(['ownerId', 'monthKey', 'purchasedAt', 'vendorName', 'accountId', 'totalAmountPaisa', 'items', 'idempotencyKey', 'viewerEmails', 'editorEmails', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'monthKey', 'purchasedAt', 'vendorName', 'accountId', 'notes', 'receiptName', 'totalAmountPaisa', 'items', 'idempotencyKey', 'viewerEmails', 'editorEmails', 'createdAt'])
+        && isStr(data.ownerId, 1, 128)
+        && isStr(data.monthKey, 7, 10)
+        && isStr(data.purchasedAt, 4, 40)
+        && isStr(data.vendorName, 0, 160)
+        && isValidId(data.accountId)
+        && (!('notes' in data) || isStr(data.notes, 0, 400))
+        && (!('receiptName' in data) || isStr(data.receiptName, 0, 200))
+        && data.totalAmountPaisa is int && data.totalAmountPaisa >= 0
+        && data.items is list && data.items.size() >= 1 && data.items.size() <= 50 && data.items[0] is map
+        && isStr(data.idempotencyKey, 1, 128)
+        && isEmailListValid(data.viewerEmails)
+        && isEmailListValid(data.editorEmails);
+    }
+
+    function isValidGrocerySettlement(data) {
+      return data.keys().hasAll(['ownerId', 'monthKey', 'totalGroceryPaisa', 'previousUnpaidPaisa', 'paidPaisa', 'remainingDuePaisa', 'status', 'payments', 'viewerEmails', 'editorEmails', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'monthKey', 'totalGroceryPaisa', 'previousUnpaidPaisa', 'paidPaisa', 'remainingDuePaisa', 'status', 'payments', 'viewerEmails', 'editorEmails', 'createdAt', 'updatedAt'])
+        && isStr(data.ownerId, 1, 128)
+        && isStr(data.monthKey, 7, 10)
+        && data.totalGroceryPaisa is int && data.totalGroceryPaisa >= 0
+        && data.previousUnpaidPaisa is int && data.previousUnpaidPaisa >= 0
+        && data.paidPaisa is int && data.paidPaisa >= 0
+        && data.remainingDuePaisa is int && data.remainingDuePaisa >= 0
+        && data.status in ['UNPAID', 'PARTIALLY_PAID', 'PAID']
+        && data.payments is list && data.payments.size() <= 30 && (data.payments.size() == 0 || data.payments[0] is map)
+        && isEmailListValid(data.viewerEmails)
+        && isEmailListValid(data.editorEmails);
+    }
+
+    function isValidDirectFund(data) {
+      return data.keys().hasAll(['ownerId', 'category', 'purpose', 'amountReceivedPaisa', 'amountSpentPaisa', 'refundsPaisa', 'remainingPaisa', 'retainedSurplusPaisa', 'receivingAccountId', 'receivedAt', 'status', 'expenses', 'viewerEmails', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'category', 'purpose', 'amountReceivedPaisa', 'amountSpentPaisa', 'refundsPaisa', 'remainingPaisa', 'retainedSurplusPaisa', 'receivingAccountId', 'receivedAt', 'status', 'settledAt', 'surplusIncomeTxId', 'expenses', 'viewerEmails', 'createdAt', 'updatedAt'])
+        && isStr(data.ownerId, 1, 128)
+        && isStr(data.category, 1, 120)
+        && isStr(data.purpose, 1, 240)
+        && data.amountReceivedPaisa is int && data.amountReceivedPaisa > 0
+        && data.amountSpentPaisa is int && data.amountSpentPaisa >= 0
+        && data.refundsPaisa is int && data.refundsPaisa >= 0
+        && data.remainingPaisa is int && data.remainingPaisa >= 0
+        && data.retainedSurplusPaisa is int && data.retainedSurplusPaisa >= 0
+        && isValidId(data.receivingAccountId)
+        && isStr(data.receivedAt, 4, 40)
+        && data.status in ['ACTIVE', 'SETTLED_RETAINED', 'SETTLED_RETURNED']
+        && (!('settledAt' in data) || isStr(data.settledAt, 0, 40))
+        && (!('surplusIncomeTxId' in data) || isStr(data.surplusIncomeTxId, 0, 128))
+        && data.expenses is list && data.expenses.size() <= 100 && (data.expenses.size() == 0 || data.expenses[0] is map)
+        && isEmailListValid(data.viewerEmails);
+    }
+
+    function isValidCustodialEntry(data) {
+      return data.keys().hasAll(['ownerId', 'entryType', 'amountPaisa', 'accountId', 'occurredAt', 'idempotencyKey', 'viewerEmails', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'entryType', 'amountPaisa', 'accountId', 'recipient', 'paymentMethod', 'reference', 'occurredAt', 'notes', 'idempotencyKey', 'viewerEmails', 'createdAt'])
+        && isStr(data.ownerId, 1, 128)
+        && data.entryType in ['opening', 'deposit', 'withdrawal', 'transfer', 'payment_on_behalf']
+        && data.amountPaisa is int && data.amountPaisa > 0
+        && isValidId(data.accountId)
+        && (!('recipient' in data) || isStr(data.recipient, 0, 160))
+        && (!('paymentMethod' in data) || isStr(data.paymentMethod, 0, 80))
+        && (!('reference' in data) || isStr(data.reference, 0, 140))
+        && isStr(data.occurredAt, 4, 40)
+        && (!('notes' in data) || isStr(data.notes, 0, 400))
+        && isStr(data.idempotencyKey, 1, 128)
+        && isEmailListValid(data.viewerEmails);
+    }
+
+    function isValidCashExchange(data) {
+      return data.keys().hasAll(['ownerId', 'personName', 'sourceAccountId', 'destinationAccountId', 'amountPaisa', 'occurredAt', 'status', 'idempotencyKey', 'viewerEmails', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'personName', 'sourceAccountId', 'destinationAccountId', 'settlementAccountId', 'amountPaisa', 'occurredAt', 'status', 'reference', 'notes', 'idempotencyKey', 'viewerEmails', 'createdAt', 'updatedAt'])
+        && isStr(data.ownerId, 1, 128)
+        && isStr(data.personName, 1, 120)
+        && isValidId(data.sourceAccountId)
+        && isValidId(data.destinationAccountId)
+        && (!('settlementAccountId' in data) || isStr(data.settlementAccountId, 0, 128))
+        && data.amountPaisa is int && data.amountPaisa > 0
+        && isStr(data.occurredAt, 4, 40)
+        && data.status in ['PENDING', 'COMPLETED']
+        && (!('reference' in data) || isStr(data.reference, 0, 140))
+        && (!('notes' in data) || isStr(data.notes, 0, 400))
+        && isStr(data.idempotencyKey, 1, 128)
+        && isEmailListValid(data.viewerEmails);
+    }
+
+    function isValidContactLedger(data) {
+      return data.keys().hasAll(['ownerId', 'ledgerType', 'personName', 'principalPaisa', 'additionalBorrowedPaisa', 'interestPaisa', 'paidPaisa', 'remainingPaisa', 'startDate', 'entries', 'viewerEmails', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'ledgerType', 'personName', 'principalPaisa', 'additionalBorrowedPaisa', 'interestPaisa', 'paidPaisa', 'remainingPaisa', 'startDate', 'dueDate', 'accountId', 'notes', 'entries', 'viewerEmails', 'createdAt', 'updatedAt'])
+        && isStr(data.ownerId, 1, 128)
+        && data.ledgerType in ['receivable', 'payable', 'loan_taken', 'loan_given']
+        && isStr(data.personName, 1, 160)
+        && data.principalPaisa is int && data.principalPaisa >= 0
+        && data.additionalBorrowedPaisa is int && data.additionalBorrowedPaisa >= 0
+        && data.interestPaisa is int && data.interestPaisa >= 0
+        && data.paidPaisa is int && data.paidPaisa >= 0
+        && data.remainingPaisa is int && data.remainingPaisa >= 0
+        && isStr(data.startDate, 4, 20)
+        && (!('dueDate' in data) || isStr(data.dueDate, 0, 20))
+        && (!('accountId' in data) || isStr(data.accountId, 0, 128))
+        && (!('notes' in data) || isStr(data.notes, 0, 400))
+        && data.entries is list && data.entries.size() <= 100 && (data.entries.size() == 0 || data.entries[0] is map)
+        && isEmailListValid(data.viewerEmails);
+    }
+
+    function isValidSpecialExpense(data) {
+      return data.keys().hasAll(['ownerId', 'year', 'category', 'title', 'amountPaisa', 'accountId', 'occurredAt', 'isRecurring', 'viewerEmails', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'year', 'category', 'title', 'amountPaisa', 'accountId', 'occurredAt', 'isRecurring', 'notes', 'viewerEmails', 'createdAt'])
+        && isStr(data.ownerId, 1, 128)
+        && data.year is int && data.year >= 2000 && data.year <= 2100
+        && isStr(data.category, 1, 120)
+        && isStr(data.title, 1, 180)
+        && data.amountPaisa is int && data.amountPaisa > 0
+        && isValidId(data.accountId)
+        && isStr(data.occurredAt, 4, 40)
+        && data.isRecurring is bool
+        && (!('notes' in data) || isStr(data.notes, 0, 400))
+        && isEmailListValid(data.viewerEmails);
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().hasAll(['ownerId', 'actorUid', 'actorEmail', 'action', 'module', 'entityId', 'summary', 'occurredAt', 'viewerEmails', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'actorUid', 'actorEmail', 'action', 'module', 'entityId', 'summary', 'occurredAt', 'viewerEmails', 'createdAt'])
+        && isStr(data.ownerId, 1, 128)
+        && isStr(data.actorUid, 1, 128)
+        && isStr(data.actorEmail, 3, 254)
+        && isStr(data.action, 1, 80)
+        && isStr(data.module, 1, 80)
+        && isStr(data.entityId, 1, 128)
+        && isStr(data.summary, 1, 400)
+        && isStr(data.occurredAt, 4, 40)
+        && isEmailListValid(data.viewerEmails);
+    }
+
+    // Connection test document
+    match /test/{docId} {
+      allow get: if isSignedIn() && isValidId(docId);
+    }
+
+    // Users & PII Isolation
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (request.auth.uid == userId || isSuperAdmin());
+      allow list: if isSuperAdminEmail() || (isSignedIn() && existing().workspaceOwnerUid == request.auth.uid);
+      allow create: if isSignedIn()
+        && isValidId(userId)
+        && isValidUserProfile(incoming())
+        && incoming().uid == request.auth.uid
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && (isSuperAdmin() || (userId == request.auth.uid && incoming().role != 'super_admin'));
+      allow update: if isSignedIn()
+        && isValidId(userId)
+        && isValidUserProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          isSuperAdmin() ||
+          (request.auth.uid == userId && incoming().role == existing().role && incoming().permissions == existing().permissions && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'updatedAt']))
+        );
+      allow delete: if isSuperAdmin() && isValidId(userId);
+    }
+
+    match /admins/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (request.auth.uid == userId || isSuperAdmin());
+      allow list: if isSuperAdminEmail();
+      allow create, update, delete: if isSuperAdminEmail() && isValidId(userId);
+    }
+
+    match /workspace_members/{memberId} {
+      allow get: if isSignedIn() && isValidId(memberId) && canViewRecord(existing());
+      allow list: if canViewRecord(existing());
+      allow create: if isSignedIn() && isValidId(memberId) && isValidWorkspaceMember(incoming()) && (incoming().ownerId == request.auth.uid || isSuperAdmin()) && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isSignedIn() && isValidId(memberId) && isValidWorkspaceMember(incoming()) && (existing().ownerId == request.auth.uid || isSuperAdmin()) && incoming().ownerId == existing().ownerId && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time;
+      allow delete: if isSignedIn() && isValidId(memberId) && (existing().ownerId == request.auth.uid || isSuperAdmin());
+    }
+
+    match /accounts/{accountId} {
+      allow get: if isValidId(accountId) && canViewRecord(existing());
+      allow list: if canViewRecord(existing());
+      allow create: if isSignedIn() && isValidId(accountId) && isValidFinancialAccount(incoming()) && incoming().ownerId == request.auth.uid && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isValidId(accountId) && isValidFinancialAccount(incoming()) && canEditRecord(existing()) && incoming().ownerId == existing().ownerId && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time && (isSuperAdmin() || incoming().diff(existing()).affectedKeys().hasOnly(['currentBalancePaisa', 'name', 'isActive', 'viewerEmails', 'editorEmails', 'updatedAt']));
+      allow delete: if false;
+    }
+
+    match /account_movements/{movementId} {
+      allow get: if isValidId(movementId) && canViewRecord(existing());
+      allow list: if canViewRecord(existing());
+      allow create: if isSignedIn() && isValidId(movementId) && isValidAccountMovement(incoming()) && isWorkspaceOperator(incoming().ownerId) && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    match /account_transfers/{transferId} {
+      allow get: if isValidId(transferId) && canViewRecord(existing());
+      allow list: if canViewRecord(existing());
+      allow create: if isSignedIn() && isValidId(transferId) && isValidAccountTransfer(incoming()) && incoming().ownerId == request.auth.uid && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    match /monthly_closings/{closingId} {
+      allow get: if isValidId(closingId) && canViewRecord(existing());
+      allow list: if canViewRecord(existing());
+      allow create: if isSignedIn() && isValidId(closingId) && isValidMonthlyClosing(incoming()) && incoming().ownerId == request.auth.uid && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    match /categories/{categoryId} {
+      allow get: if isValidId(categoryId) && canViewRecord(existing());
+      allow list: if canViewRecord(existing());
+      allow create: if isSignedIn() && isValidId(categoryId) && isValidCategory(incoming()) && isWorkspaceOperator(incoming().ownerId) && incoming().createdAt == request.time;
+      allow update: if isValidId(categoryId) && isValidCategory(incoming()) && canEditRecord(existing()) && incoming().ownerId == existing().ownerId && incoming().createdAt == existing().createdAt && (isSuperAdmin() || incoming().diff(existing()).affectedKeys().hasOnly(['name', 'nameBn', 'isActive', 'viewerEmails', 'editorEmails']));
+      allow delete: if false;
+    }
+
+    match /personal_transactions/{txId} {
+      allow get: if isValidId(txId) && canViewRecord(existing());
+      allow list: if canViewRecord(existing());
+      allow create: if isSignedIn() && isValidId(txId) && isValidPersonalTransaction(incoming()) && isWorkspaceOperator(incoming().ownerId) && incoming().createdAt == request.time;
+      allow update: if isValidId(txId) && isValidPersonalTransaction(incoming()) && canEditRecord(existing()) && incoming().ownerId == existing().ownerId && incoming().createdAt == existing().createdAt && (isSuperAdmin() || incoming().diff(existing()).affectedKeys().hasOnly(['description', 'location', 'beneficiary', 'viewerEmails', 'editorEmails']));
+      allow delete: if false;
+    }
+
+    match /trips/{tripId} {
+      allow get: if isValidId(tripId) && canViewRecord(existing());
+      allow list: if canViewRecord(existing());
+      allow create: if isSignedIn() && isValidId(tripId) && isValidTrip(incoming()) && incoming().ownerId == request.auth.uid && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isValidId(tripId) && isValidTrip(incoming()) && isOwner(existing()) && incoming().ownerId == existing().ownerId && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time && (isSuperAdmin() || incoming().diff(existing()).affectedKeys().hasOnly(['totalExpensePaisa', 'notes', 'endDate', 'updatedAt', 'viewerEmails']));
+      allow delete: if false;
+    }
+
+    match /trip_expenses/{expenseId} {
+      allow get: if isValidId(expenseId) && canViewRecord(existing());
+      allow list: if canViewRecord(existing());
+      allow create: if isSignedIn() && isValidId(expenseId) && isValidTripExpense(incoming()) && incoming().ownerId == request.auth.uid && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    match /grocery_products/{productId} {
+      allow get: if isValidId(productId) && canViewRecord(existing());
+      allow list: if canViewRecord(existing());
+      allow create: if isSignedIn() && isValidId(productId) && isValidGroceryProduct(incoming()) && isWorkspaceOperator(incoming().ownerId) && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isValidId(productId) && isValidGroceryProduct(incoming()) && canEditRecord(existing()) && incoming().ownerId == existing().ownerId && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time && (isSuperAdmin() || incoming().diff(existing()).affectedKeys().hasOnly(['name', 'nameBn', 'defaultUnit', 'defaultUnitPricePaisa', 'isActive', 'viewerEmails', 'editorEmails', 'updatedAt']));
+      allow delete: if false;
+    }
+
+    match /grocery_purchases/{purchaseId} {
+      allow get: if isValidId(purchaseId) && canViewRecord(existing());
+      allow list: if canViewRecord(existing());
+      allow create: if isSignedIn() && isValidId(purchaseId) && isValidGroceryPurchase(incoming()) && isWorkspaceOperator(incoming().ownerId) && incoming().createdAt == request.time;
+      allow update: if isValidId(purchaseId) && isValidGroceryPurchase(incoming()) && canEditRecord(existing()) && incoming().ownerId == existing().ownerId && incoming().createdAt == existing().createdAt && (isSuperAdmin() || incoming().diff(existing()).affectedKeys().hasOnly(['notes', 'vendorName', 'viewerEmails', 'editorEmails']));
+      allow delete: if false;
+    }
+
+    match /grocery_settlements/{settlementId} {
+      allow get: if isValidId(settlementId) && canViewRecord(existing());
+      allow list: if canViewRecord(existing());
+      allow create: if isSignedIn() && isValidId(settlementId) && isValidGrocerySettlement(incoming()) && isWorkspaceOperator(incoming().ownerId) && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isValidId(settlementId) && isValidGrocerySettlement(incoming()) && canEditRecord(existing()) && incoming().ownerId == existing().ownerId && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time && (isSuperAdmin() || incoming().diff(existing()).affectedKeys().hasOnly(['totalGroceryPaisa', 'previousUnpaidPaisa', 'paidPaisa', 'remainingDuePaisa', 'status', 'payments', 'viewerEmails', 'editorEmails', 'updatedAt']));
+      allow delete: if false;
+    }
+
+    match /direct_funds/{fundId} {
+      allow get: if isValidId(fundId) && canViewRecord(existing());
+      allow list: if canViewRecord(existing());
+      allow create: if isSignedIn() && isValidId(fundId) && isValidDirectFund(incoming()) && incoming().ownerId == request.auth.uid && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isValidId(fundId) && isValidDirectFund(incoming()) && isOwner(existing()) && incoming().ownerId == existing().ownerId && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time && (isSuperAdmin() || (existing().status == 'ACTIVE' && incoming().diff(existing()).affectedKeys().hasOnly(['amountSpentPaisa', 'refundsPaisa', 'remainingPaisa', 'retainedSurplusPaisa', 'status', 'settledAt', 'surplusIncomeTxId', 'expenses', 'updatedAt'])));
+      allow delete: if false;
+    }
+
+    match /custodial_ledger/{entryId} {
+      allow get: if isValidId(entryId) && canViewRecord(existing());
+      allow list: if canViewRecord(existing());
+      allow create: if isSignedIn() && isValidId(entryId) && isValidCustodialEntry(incoming()) && incoming().ownerId == request.auth.uid && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    match /cash_exchanges/{exchangeId} {
+      allow get: if isValidId(exchangeId) && canViewRecord(existing());
+      allow list: if canViewRecord(existing());
+      allow create: if isSignedIn() && isValidId(exchangeId) && isValidCashExchange(incoming()) && incoming().ownerId == request.auth.uid && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isValidId(exchangeId) && isValidCashExchange(incoming()) && isOwner(existing()) && incoming().ownerId == existing().ownerId && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time && (isSuperAdmin() || (existing().status == 'PENDING' && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'settlementAccountId', 'reference', 'notes', 'updatedAt'])));
+      allow delete: if false;
+    }
+
+    match /contacts_ledger/{ledgerId} {
+      allow get: if isValidId(ledgerId) && canViewRecord(existing());
+      allow list: if canViewRecord(existing());
+      allow create: if isSignedIn() && isValidId(ledgerId) && isValidContactLedger(incoming()) && incoming().ownerId == request.auth.uid && incoming().createdAt == request.time && incoming().updatedAt == request.time;
+      allow update: if isValidId(ledgerId) && isValidContactLedger(incoming()) && isOwner(existing()) && incoming().ownerId == existing().ownerId && incoming().createdAt == existing().createdAt && incoming().updatedAt == request.time && (isSuperAdmin() || incoming().diff(existing()).affectedKeys().hasOnly(['additionalBorrowedPaisa', 'interestPaisa', 'paidPaisa', 'remainingPaisa', 'dueDate', 'notes', 'entries', 'updatedAt']));
+      allow delete: if false;
+    }
+
+    match /special_expenses/{expenseId} {
+      allow get: if isValidId(expenseId) && canViewRecord(existing());
+      allow list: if canViewRecord(existing());
+      allow create: if isSignedIn() && isValidId(expenseId) && isValidSpecialExpense(incoming()) && incoming().ownerId == request.auth.uid && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+
+    match /audit_logs/{logId} {
+      allow get: if isValidId(logId) && canViewRecord(existing());
+      allow list: if canViewRecord(existing());
+      allow create: if isSignedIn() && isValidId(logId) && isValidAuditLog(incoming()) && incoming().actorUid == request.auth.uid && incoming().createdAt == request.time;
+      allow update, delete: if false;
+    }
+  }
+}

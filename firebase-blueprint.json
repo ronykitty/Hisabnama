@@ -1,0 +1,470 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated user profile and module-level RBAC permissions.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "email": { "type": "string", "maxLength": 254 },
+        "displayName": { "type": "string", "maxLength": 120 },
+        "role": { "type": "string", "enum": ["super_admin", "family_viewer", "market_viewer", "entry_operator", "custom"] },
+        "workspaceOwnerUid": { "type": "string", "maxLength": 128 },
+        "isActive": { "type": "boolean" },
+        "permissions": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "displayName", "role", "workspaceOwnerUid", "isActive", "permissions", "createdAt", "updatedAt"]
+    },
+    "WorkspaceMember": {
+      "title": "WorkspaceMember",
+      "description": "Household user account and module permission assignments managed by Super Admin.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "username": { "type": "string", "maxLength": 80 },
+        "email": { "type": "string", "maxLength": 254 },
+        "role": { "type": "string", "enum": ["super_admin", "family_viewer", "market_viewer", "entry_operator", "custom"] },
+        "isActive": { "type": "boolean" },
+        "permissions": { "type": "object" },
+        "viewerEmails": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "username", "email", "role", "isActive", "permissions", "viewerEmails", "createdAt", "updatedAt"]
+    },
+    "FinancialAccount": {
+      "title": "FinancialAccount",
+      "description": "Cash, bKash, Nagad, Rocket, Bank, or Custom financial account using integer paisa balances.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 120 },
+        "accountType": { "type": "string", "enum": ["cash", "bkash", "nagad", "rocket", "bank", "custom"] },
+        "bankName": { "type": "string", "maxLength": 120 },
+        "openingBalancePaisa": { "type": "integer" },
+        "currentBalancePaisa": { "type": "integer" },
+        "isActive": { "type": "boolean" },
+        "viewerEmails": { "type": "array" },
+        "editorEmails": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "name", "accountType", "openingBalancePaisa", "currentBalancePaisa", "isActive", "viewerEmails", "editorEmails", "createdAt", "updatedAt"]
+    },
+    "AccountMovement": {
+      "title": "AccountMovement",
+      "description": "Immutable account balance movement record for reconciliation.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "accountId": { "type": "string", "maxLength": 128 },
+        "movementType": { "type": "string", "maxLength": 60 },
+        "direction": { "type": "string", "enum": ["credit", "debit"] },
+        "amountPaisa": { "type": "integer" },
+        "balanceAfterPaisa": { "type": "integer" },
+        "referenceModule": { "type": "string", "maxLength": 60 },
+        "referenceId": { "type": "string", "maxLength": 128 },
+        "occurredAt": { "type": "string", "maxLength": 40 },
+        "description": { "type": "string", "maxLength": 300 },
+        "viewerEmails": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "accountId", "movementType", "direction", "amountPaisa", "balanceAfterPaisa", "referenceModule", "referenceId", "occurredAt", "description", "viewerEmails", "createdAt"]
+    },
+    "AccountTransfer": {
+      "title": "AccountTransfer",
+      "description": "Atomic account-to-account transfer or balance adjustment.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "fromAccountId": { "type": "string", "maxLength": 128 },
+        "toAccountId": { "type": "string", "maxLength": 128 },
+        "amountPaisa": { "type": "integer" },
+        "transferType": { "type": "string", "enum": ["transfer", "adjustment"] },
+        "occurredAt": { "type": "string", "maxLength": 40 },
+        "notes": { "type": "string", "maxLength": 400 },
+        "idempotencyKey": { "type": "string", "maxLength": 128 },
+        "viewerEmails": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "fromAccountId", "toAccountId", "amountPaisa", "transferType", "occurredAt", "idempotencyKey", "viewerEmails", "createdAt"]
+    },
+    "MonthlyClosing": {
+      "title": "MonthlyClosing",
+      "description": "Month-end closing snapshot for opening/closing continuity.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "monthKey": { "type": "string", "maxLength": 10 },
+        "totalPersonalAssetsPaisa": { "type": "integer" },
+        "totalCustodialPaisa": { "type": "integer" },
+        "accountSnapshots": { "type": "array" },
+        "notes": { "type": "string", "maxLength": 400 },
+        "viewerEmails": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "monthKey", "totalPersonalAssetsPaisa", "totalCustodialPaisa", "accountSnapshots", "viewerEmails", "createdAt"]
+    },
+    "TransactionCategory": {
+      "title": "TransactionCategory",
+      "description": "Persistent custom or default parent/sub categories for personal income and expenses.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "kind": { "type": "string", "enum": ["expense", "income"] },
+        "name": { "type": "string", "maxLength": 120 },
+        "nameBn": { "type": "string", "maxLength": 120 },
+        "parentId": { "type": "string", "maxLength": 128 },
+        "isSystem": { "type": "boolean" },
+        "isActive": { "type": "boolean" },
+        "viewerEmails": { "type": "array" },
+        "editorEmails": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "kind", "name", "nameBn", "isSystem", "isActive", "viewerEmails", "editorEmails", "createdAt"]
+    },
+    "PersonalTransaction": {
+      "title": "PersonalTransaction",
+      "description": "Personal income or expense ledger entry (strictly separated from grocery, custodial, and unspent direct funds).",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "type": { "type": "string", "enum": ["income", "expense"] },
+        "amountPaisa": { "type": "integer" },
+        "occurredAt": { "type": "string", "maxLength": 40 },
+        "monthKey": { "type": "string", "maxLength": 10 },
+        "categoryId": { "type": "string", "maxLength": 128 },
+        "categoryName": { "type": "string", "maxLength": 120 },
+        "subcategoryId": { "type": "string", "maxLength": 128 },
+        "subcategoryName": { "type": "string", "maxLength": 120 },
+        "accountId": { "type": "string", "maxLength": 128 },
+        "description": { "type": "string", "maxLength": 400 },
+        "sourceOrPayer": { "type": "string", "maxLength": 160 },
+        "location": { "type": "string", "maxLength": 160 },
+        "beneficiary": { "type": "string", "maxLength": 160 },
+        "attachmentName": { "type": "string", "maxLength": 200 },
+        "tripId": { "type": "string", "maxLength": 128 },
+        "linkedDirectFundId": { "type": "string", "maxLength": 128 },
+        "isReversal": { "type": "boolean" },
+        "reversesTransactionId": { "type": "string", "maxLength": 128 },
+        "idempotencyKey": { "type": "string", "maxLength": 128 },
+        "viewerEmails": { "type": "array" },
+        "editorEmails": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "type", "amountPaisa", "occurredAt", "monthKey", "categoryId", "categoryName", "accountId", "description", "isReversal", "idempotencyKey", "viewerEmails", "editorEmails", "createdAt"]
+    },
+    "Trip": {
+      "title": "Trip",
+      "description": "Dedicated trip and travel expenditure container.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 160 },
+        "destination": { "type": "string", "maxLength": 160 },
+        "country": { "type": "string", "maxLength": 100 },
+        "city": { "type": "string", "maxLength": 100 },
+        "startDate": { "type": "string", "maxLength": 20 },
+        "endDate": { "type": "string", "maxLength": 20 },
+        "transportType": { "type": "string", "maxLength": 60 },
+        "totalExpensePaisa": { "type": "integer" },
+        "notes": { "type": "string", "maxLength": 400 },
+        "viewerEmails": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "name", "destination", "country", "city", "startDate", "endDate", "transportType", "totalExpensePaisa", "viewerEmails", "createdAt", "updatedAt"]
+    },
+    "TripExpense": {
+      "title": "TripExpense",
+      "description": "Individual trip expense record.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "tripId": { "type": "string", "maxLength": 128 },
+        "category": { "type": "string", "enum": ["Accommodation", "Food", "Tickets", "Local Transportation", "Sightseeing", "Other"] },
+        "amountPaisa": { "type": "integer" },
+        "accountId": { "type": "string", "maxLength": 128 },
+        "occurredAt": { "type": "string", "maxLength": 40 },
+        "description": { "type": "string", "maxLength": 300 },
+        "linkedPersonalTxId": { "type": "string", "maxLength": 128 },
+        "viewerEmails": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "tripId", "category", "amountPaisa", "accountId", "occurredAt", "description", "viewerEmails", "createdAt"]
+    },
+    "GroceryProduct": {
+      "title": "GroceryProduct",
+      "description": "Independent household grocery product catalog record.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 140 },
+        "nameBn": { "type": "string", "maxLength": 140 },
+        "parentCategory": { "type": "string", "maxLength": 100 },
+        "defaultUnit": { "type": "string", "maxLength": 40 },
+        "defaultUnitPricePaisa": { "type": "integer" },
+        "isActive": { "type": "boolean" },
+        "isCustom": { "type": "boolean" },
+        "viewerEmails": { "type": "array" },
+        "editorEmails": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "name", "nameBn", "parentCategory", "defaultUnit", "isActive", "isCustom", "viewerEmails", "editorEmails", "createdAt", "updatedAt"]
+    },
+    "GroceryPurchase": {
+      "title": "GroceryPurchase",
+      "description": "Daily household grocery purchase receipt with line items.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "monthKey": { "type": "string", "maxLength": 10 },
+        "purchasedAt": { "type": "string", "maxLength": 40 },
+        "vendorName": { "type": "string", "maxLength": 160 },
+        "accountId": { "type": "string", "maxLength": 128 },
+        "notes": { "type": "string", "maxLength": 400 },
+        "receiptName": { "type": "string", "maxLength": 200 },
+        "totalAmountPaisa": { "type": "integer" },
+        "items": { "type": "array" },
+        "idempotencyKey": { "type": "string", "maxLength": 128 },
+        "viewerEmails": { "type": "array" },
+        "editorEmails": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "monthKey", "purchasedAt", "vendorName", "accountId", "totalAmountPaisa", "items", "idempotencyKey", "viewerEmails", "editorEmails", "createdAt"]
+    },
+    "GrocerySettlement": {
+      "title": "GrocerySettlement",
+      "description": "Monthly household grocery settlement ledger payable by Sohag Bhai.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "monthKey": { "type": "string", "maxLength": 10 },
+        "totalGroceryPaisa": { "type": "integer" },
+        "previousUnpaidPaisa": { "type": "integer" },
+        "paidPaisa": { "type": "integer" },
+        "remainingDuePaisa": { "type": "integer" },
+        "status": { "type": "string", "enum": ["UNPAID", "PARTIALLY_PAID", "PAID"] },
+        "payments": { "type": "array" },
+        "viewerEmails": { "type": "array" },
+        "editorEmails": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "monthKey", "totalGroceryPaisa", "previousUnpaidPaisa", "paidPaisa", "remainingDuePaisa", "status", "payments", "viewerEmails", "editorEmails", "createdAt", "updatedAt"]
+    },
+    "DirectFund": {
+      "title": "DirectFund",
+      "description": "Sohag Bhai direct fund budget with expenses, refunds, and surplus recognition.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "category": { "type": "string", "maxLength": 120 },
+        "purpose": { "type": "string", "maxLength": 240 },
+        "amountReceivedPaisa": { "type": "integer" },
+        "amountSpentPaisa": { "type": "integer" },
+        "refundsPaisa": { "type": "integer" },
+        "remainingPaisa": { "type": "integer" },
+        "retainedSurplusPaisa": { "type": "integer" },
+        "receivingAccountId": { "type": "string", "maxLength": 128 },
+        "receivedAt": { "type": "string", "maxLength": 40 },
+        "status": { "type": "string", "enum": ["ACTIVE", "SETTLED_RETAINED", "SETTLED_RETURNED"] },
+        "settledAt": { "type": "string", "maxLength": 40 },
+        "surplusIncomeTxId": { "type": "string", "maxLength": 128 },
+        "expenses": { "type": "array" },
+        "viewerEmails": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "category", "purpose", "amountReceivedPaisa", "amountSpentPaisa", "refundsPaisa", "remainingPaisa", "retainedSurplusPaisa", "receivingAccountId", "receivedAt", "status", "expenses", "viewerEmails", "createdAt", "updatedAt"]
+    },
+    "CustodialEntry": {
+      "title": "CustodialEntry",
+      "description": "Sohag Bhai custodial money held on his behalf (never personal income or net worth).",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "entryType": { "type": "string", "enum": ["opening", "deposit", "withdrawal", "transfer", "payment_on_behalf"] },
+        "amountPaisa": { "type": "integer" },
+        "accountId": { "type": "string", "maxLength": 128 },
+        "recipient": { "type": "string", "maxLength": 160 },
+        "paymentMethod": { "type": "string", "maxLength": 80 },
+        "reference": { "type": "string", "maxLength": 140 },
+        "occurredAt": { "type": "string", "maxLength": 40 },
+        "notes": { "type": "string", "maxLength": 400 },
+        "idempotencyKey": { "type": "string", "maxLength": 128 },
+        "viewerEmails": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "entryType", "amountPaisa", "accountId", "occurredAt", "idempotencyKey", "viewerEmails", "createdAt"]
+    },
+    "CashExchange": {
+      "title": "CashExchange",
+      "description": "Bhabhi and Sakina internal cash/bKash exchange ledger.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "personName": { "type": "string", "maxLength": 120 },
+        "sourceAccountId": { "type": "string", "maxLength": 128 },
+        "destinationAccountId": { "type": "string", "maxLength": 128 },
+        "settlementAccountId": { "type": "string", "maxLength": 128 },
+        "amountPaisa": { "type": "integer" },
+        "occurredAt": { "type": "string", "maxLength": 40 },
+        "status": { "type": "string", "enum": ["PENDING", "COMPLETED"] },
+        "reference": { "type": "string", "maxLength": 140 },
+        "notes": { "type": "string", "maxLength": 400 },
+        "idempotencyKey": { "type": "string", "maxLength": 128 },
+        "viewerEmails": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "personName", "sourceAccountId", "destinationAccountId", "amountPaisa", "occurredAt", "status", "idempotencyKey", "viewerEmails", "createdAt", "updatedAt"]
+    },
+    "ContactLedger": {
+      "title": "ContactLedger",
+      "description": "Receivables, payables, and loan accounts with installment & interest tracking.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "ledgerType": { "type": "string", "enum": ["receivable", "payable", "loan_taken", "loan_given"] },
+        "personName": { "type": "string", "maxLength": 160 },
+        "principalPaisa": { "type": "integer" },
+        "additionalBorrowedPaisa": { "type": "integer" },
+        "interestPaisa": { "type": "integer" },
+        "paidPaisa": { "type": "integer" },
+        "remainingPaisa": { "type": "integer" },
+        "startDate": { "type": "string", "maxLength": 20 },
+        "dueDate": { "type": "string", "maxLength": 20 },
+        "accountId": { "type": "string", "maxLength": 128 },
+        "notes": { "type": "string", "maxLength": 400 },
+        "entries": { "type": "array" },
+        "viewerEmails": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "ledgerType", "personName", "principalPaisa", "additionalBorrowedPaisa", "interestPaisa", "paidPaisa", "remainingPaisa", "startDate", "entries", "viewerEmails", "createdAt", "updatedAt"]
+    },
+    "SpecialExpense": {
+      "title": "SpecialExpense",
+      "description": "Qurbani, Eid, Father visit, emergency, and multi-year special family expenses.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "year": { "type": "integer" },
+        "category": { "type": "string", "maxLength": 120 },
+        "title": { "type": "string", "maxLength": 180 },
+        "amountPaisa": { "type": "integer" },
+        "accountId": { "type": "string", "maxLength": 128 },
+        "occurredAt": { "type": "string", "maxLength": 40 },
+        "isRecurring": { "type": "boolean" },
+        "notes": { "type": "string", "maxLength": 400 },
+        "viewerEmails": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "year", "category", "title", "amountPaisa", "accountId", "occurredAt", "isRecurring", "viewerEmails", "createdAt"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Immutable financial & permission audit log.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "maxLength": 128 },
+        "actorUid": { "type": "string", "maxLength": 128 },
+        "actorEmail": { "type": "string", "maxLength": 254 },
+        "action": { "type": "string", "maxLength": 80 },
+        "module": { "type": "string", "maxLength": 80 },
+        "entityId": { "type": "string", "maxLength": 128 },
+        "summary": { "type": "string", "maxLength": 400 },
+        "occurredAt": { "type": "string", "maxLength": 40 },
+        "viewerEmails": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "actorUid", "actorEmail", "action", "module", "entityId", "summary", "occurredAt", "viewerEmails", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "User profiles and RBAC permissions (strict owner/admin read)."
+    },
+    "/admins/{userId}": {
+      "schema": { "type": "object" },
+      "description": "Super Admin role marker documents."
+    },
+    "/workspace_members/{memberId}": {
+      "schema": { "$ref": "#/entities/WorkspaceMember" },
+      "description": "Super Admin managed family/operator accounts and permissions."
+    },
+    "/accounts/{accountId}": {
+      "schema": { "$ref": "#/entities/FinancialAccount" },
+      "description": "Cash, bKash, Nagad, Rocket, and Bank accounts."
+    },
+    "/account_movements/{movementId}": {
+      "schema": { "$ref": "#/entities/AccountMovement" },
+      "description": "Immutable account movement history."
+    },
+    "/account_transfers/{transferId}": {
+      "schema": { "$ref": "#/entities/AccountTransfer" },
+      "description": "Internal transfers and adjustments."
+    },
+    "/monthly_closings/{closingId}": {
+      "schema": { "$ref": "#/entities/MonthlyClosing" },
+      "description": "Month-end closing snapshots."
+    },
+    "/categories/{categoryId}": {
+      "schema": { "$ref": "#/entities/TransactionCategory" },
+      "description": "Persistent personal expense and income categories."
+    },
+    "/personal_transactions/{txId}": {
+      "schema": { "$ref": "#/entities/PersonalTransaction" },
+      "description": "Personal income and expense transactions."
+    },
+    "/trips/{tripId}": {
+      "schema": { "$ref": "#/entities/Trip" },
+      "description": "Travel management trips."
+    },
+    "/trip_expenses/{expenseId}": {
+      "schema": { "$ref": "#/entities/TripExpense" },
+      "description": "Trip expense entries."
+    },
+    "/grocery_products/{productId}": {
+      "schema": { "$ref": "#/entities/GroceryProduct" },
+      "description": "Independent grocery product catalog items."
+    },
+    "/grocery_purchases/{purchaseId}": {
+      "schema": { "$ref": "#/entities/GroceryPurchase" },
+      "description": "Daily household grocery purchases."
+    },
+    "/grocery_settlements/{settlementId}": {
+      "schema": { "$ref": "#/entities/GrocerySettlement" },
+      "description": "Monthly Sohag Bhai grocery settlement ledgers."
+    },
+    "/direct_funds/{fundId}": {
+      "schema": { "$ref": "#/entities/DirectFund" },
+      "description": "Sohag Bhai direct funds and surplus settlements."
+    },
+    "/custodial_ledger/{entryId}": {
+      "schema": { "$ref": "#/entities/CustodialEntry" },
+      "description": "Sohag Bhai custodial bank ledger."
+    },
+    "/cash_exchanges/{exchangeId}": {
+      "schema": { "$ref": "#/entities/CashExchange" },
+      "description": "Bhabhi and Sakina internal cash exchange ledger."
+    },
+    "/contacts_ledger/{ledgerId}": {
+      "schema": { "$ref": "#/entities/ContactLedger" },
+      "description": "Receivables, payables, and loans."
+    },
+    "/special_expenses/{expenseId}": {
+      "schema": { "$ref": "#/entities/SpecialExpense" },
+      "description": "Special annual & family expenses."
+    },
+    "/audit_logs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Immutable system audit trail."
+    }
+  }
+}

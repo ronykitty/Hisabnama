@@ -1,0 +1,8 @@
+{
+  "name": "HISABNAMA — হিসাবনামা",
+  "description": "Personal Finance, Family Accounting & Household Management System (হিসাবনামা)",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

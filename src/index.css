@@ -1,0 +1,44 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --hisab-green: #0B5D4B;
+    --hisab-green-hover: #094A3B;
+    --hisab-amber: #F2A93B;
+    --hisab-ink: #10211C;
+    --hisab-paper: #F6F4EE;
+    --hisab-surface: #FFFFFF;
+  }
+
+  html {
+    font-family: 'Hind Siliguri', 'Noto Sans Bengali', 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+    scroll-behavior: smooth;
+  }
+
+  body {
+    font-family: 'Hind Siliguri', 'Noto Sans Bengali', 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+  }
+}
+
+.font-numeric {
+  font-family: 'Inter', 'JetBrains Mono', 'Noto Sans Bengali', monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+@media print {
+  .no-print {
+    display: none !important;
+  }
+  .print-only {
+    display: block !important;
+  }
+  body {
+    background: #ffffff !important;
+    color: #000000 !important;
+  }
+}
